@@ -27,6 +27,19 @@
   .site-nav .nav-list-expander {
     display: none !important;
   }
+
+  /* The site title is long enough to wrap to three lines at some widths.
+     At desktop widths (>= 50rem) the theme fixes the sidebar header
+     (.site-header) at 3.75rem, enough for two lines, and cuts off the rest.
+     This lets the header grow to fit the title instead. The navigation
+     below it scrolls, so it only gets slightly less room. */
+  @media (min-width: 50rem) {
+    .site-header {
+      height: auto;
+      min-height: 3.75rem;
+      max-height: none;
+    }
+  }
 </style>
 
 <script>

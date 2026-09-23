@@ -54,6 +54,30 @@ mechanism by which a dependent application would break — but "no obvious
 mechanism" is a reason to expect it to be fine, not a substitute for
 checking once after an actual restore.
 
+What the restore rehearsal on test copies did and did not cover:
+
+- **OBJECTIDs change.** Restored features get new OBJECTIDs. Anything that
+  refers to a feature by OBJECTID (an alert, a list of records to fix) will
+  not match after a restore.
+- **GlobalIDs:** the tool asks the service to keep them, but whether it does
+  has not been confirmed. Nothing in this project depends on them.
+- **The delete step** took six seconds on the points layer (about 54,000
+  features). It has not been timed at the size of the lines layer (about
+  142,000). The tool falls back to deleting in batches if the single call
+  fails, but that fallback has never been needed, so it has not run for
+  real.
+
+## Other things to keep an eye on
+
+- **Rules that have never fired for real:** `total_length` and the
+  feature-count `increase` rule are tested but have not yet been triggered
+  by real data.
+- **The notification job's code can go stale** if the "Publish notify code"
+  workflow stops running (for example because a secret expired). The
+  Jenkins job would keep running the last published version with no error.
+  Each Jenkins build log prints the commit the code came from; compare it
+  with `main` now and then.
+
 ## Service reconstruction is not a written runbook
 
 [Restoring a layer in place]({{ site.baseurl }}{% link developer-guide/restore-inplace.md %})

@@ -18,7 +18,7 @@ This README is the developer's entry point. For the user guide (what an alert me
 
 Everything here is **read-only** with respect to the production feature layers. The scheduled jobs authenticate, read layer definitions, run queries, and call `export()` to produce a file geodatabase — which creates a temporary item in the authenticating account's own content folder and deletes it once downloaded. No pipeline code deletes, appends, updates, calculates or truncates a feature under any condition.
 
-**There is no automated restore, and there will not be one.** The response to a failed check is an alert. Recovery is a deliberate human decision made by the data owner after a problem has been diagnosed, because:
+**There is no automated restore.** The response to a failed check is an alert. Recovery is a deliberate human decision made by the data owner after a problem has been diagnosed, because:
 
 - Restoring discards every legitimate edit made since the snapshot, and only the data owner can weigh that trade-off.
 - Automated recovery would turn a false positive into real data loss.
@@ -26,7 +26,7 @@ Everything here is **read-only** with respect to the production feature layers. 
 
 Restore procedures are documented runbooks carried out by a person. Any tooling written to support them stays outside the pipeline, is never referenced by a workflow, and requires explicit arguments and typed confirmation.
 
-`restore/restore_layer.py` is that tooling, and the exception that proves the rule above: it is the one file here that can delete a feature. It is a resource for the data owner, not part of anything scheduled. Nothing imports it, no workflow can reach it, it reads no configuration and holds no object storage credentials, it authenticates only through `AGO_USERNAME_RESTORE` / `AGO_PASSWORD_RESTORE` rather than the pipeline's own credentials, it verifies the artifact's checksum before it deletes anything, and it changes nothing without `--execute` and a typed confirmation. The two production items are refused outright unless the run explicitly names who approved it. `tests/test_restore.py` asserts each of those as a property rather than trusting them as a convention. The procedure is [docs/developer-guide/restore-inplace.md](docs/developer-guide/restore-inplace.md).
+`restore/restore_layer.py` is that tooling, and it is the only file here that can delete a feature. It is run by hand, after the data owner approves a restore, and is not part of anything scheduled. Nothing imports it, no workflow can run it, it reads no configuration and has no object storage credentials, it signs in only with `AGO_USERNAME_RESTORE` / `AGO_PASSWORD_RESTORE` (not the pipeline's own credentials), it checks the artifact's checksum before it deletes anything, and it changes nothing without `--execute` and a typed confirmation. The two production items are refused unless the run names who approved the restore. `tests/test_restore.py` tests each of these. The procedure is [docs/developer-guide/restore-inplace.md](docs/developer-guide/restore-inplace.md).
 
 
 ## How it works
@@ -68,11 +68,11 @@ File geodatabase is used because it preserves field types, nulls, coded-value do
 
 **Checks** run daily. They collect dataset-level metrics from live queries — feature count, extent, spatial bin distribution over a fixed 50 km grid, total length, schema fingerprint, missing-value rates, distinct coded values — and compare each against the previous run, a rolling 30-day median, and the most recent monthly baseline. The result is one of `PASS`, `BASELINE`, `WARN`, `DATA_FAIL` or `SYSTEM_FAIL`.
 
-Every one of those rules asks whether something *changed*. A separate class of finding asks whether the data can be right at all — a feature whose coordinates place it outside British Columbia is wrong on the first run and on the four hundredth, and no comparison will ever show it. Findings are reported in the run's details and never in its status, so a known-bad record raises an alert without blocking anything for as long as it goes uncorrected.
+Every one of those rules asks whether something *changed*. A separate class of finding asks whether the data can be right at all — a feature whose coordinates place it outside British Columbia is wrong and no comparison will ever show it. Findings are reported in the run's details and never in its status, so a known-bad record raises an alert without blocking anything for as long as it goes uncorrected.
 
 `DATA_FAIL` and `SYSTEM_FAIL` are kept distinct on purpose. An authentication failure or storage timeout is an operational problem, not a data anomaly; it alerts just as loudly, but it must never be allowed to block the nightly push for reasons unrelated to data quality.
 
-**Notification** is a hybrid. The GitHub Actions jobs do all the work and write a status object to object storage on every run. A small JENKINS job on an internal GTS server polls those objects and sends email, because the internal mail relay is not reachable from GitHub-hosted runners. That job also asserts the schedule positively — if an expected run produced no result, it alerts. A scheduled job that silently stops otherwise looks identical to one that keeps passing.
+**Notification** is a hybrid. The GitHub Actions jobs do all the work and write a status object to object storage on every run. A small Jenkins job on an internal server polls those objects every hour and sends email, because the internal mail relay is not reachable from GitHub-hosted runners. That job also asserts the schedule positively — if an expected run produced no result, it alerts. A scheduled job that silently stops otherwise looks identical to one that keeps passing.
 
 Staleness is measured from the slot a run was *due* in, never as hours since the last run: the Friday-to-Monday backup gap is 72 hours by design and would otherwise raise a false alarm every weekend.
 
@@ -84,56 +84,61 @@ The notification job reads the status objects and writes exactly one thing: its 
 ## Repository layout
 
 ```
-config.yml            all settings; read once at the entry point
-requirements.txt      pinned dependencies
-backup.py             export, manifest, upload, promote, prune
-checks.py             metrics and comparison; importable, no arcpy
-storage.py            object storage wrapper
-status.py             run status object, and the helpers both jobs share
-run_backup.py         entry point
-run_checks.py         entry point
-preflight.py          read-only environment and assumption check
-jenkins/              notification job, with its own short requirements.txt
-restore/              manual restore tool; not part of the pipeline, imported by nothing
-tests/                known-answer tests for the check rules
-docs/                 restore runbooks and guides
-.github/workflows/    scheduled jobs
+config.yml              all settings; read once at the entry point
+requirements.txt        pinned dependencies
+backup.py               export, manifest, upload, promote, prune
+checks.py               metrics and comparison; importable, no arcpy
+storage.py              object storage wrapper
+status.py               run status object, and the helpers both jobs share
+run_backup.py           entry point for the backup job
+run_checks.py           entry point for the check job
+preflight.py            read-only environment and assumption check, run by hand
+publish_notify_code.py  uploads the notification job's code to object storage
+jenkins/                notification job (notify.py, Jenkinsfile), with its own short requirements.txt
+restore/                manual restore tool; not part of the pipeline, imported by nothing
+tests/                  known-answer tests
+docs/                   documentation site (user guide and developer guide)
+.github/workflows/      scheduled backup and check jobs, and the notify code publish
 ```
 
-`jenkins/` is deliberately isolated and shares no imports with the rest of the repository. It installs from `jenkins/requirements.txt` — `boto3`, `PyYAML` and `tzdata`, all pure Python — so the server running it never has `arcgis` or a geodatabase reader installed. The small amount of duplication that isolation costs is deliberate and is marked as such in the code.
+`jenkins/` is kept separate and shares no imports with the rest of the repository. It needs only what is listed in `jenkins/requirements.txt` — `boto3`, `PyYAML` and `tzdata`, all pure Python — so the Jenkins server never needs `arcgis` or a geodatabase reader. The few small helpers it copies from elsewhere are marked in the code.
 
-`checks.py` is isolated in the other direction: it never imports `backup.py`, which needs a geodatabase reader that the internal server has no reason to install just to run a few queries. Anything the two jobs share therefore lives in `status.py`, which imports nothing beyond `storage.py` and the standard library.
+The Jenkins agents cannot reach GitHub, so on every push to `main` that changes `jenkins/notify.py` or `config.yml`, the "Publish notify code" workflow uploads both files to object storage, and the Jenkins job downloads them at the start of each run.
+
+`checks.py` never imports `backup.py`, which needs a geodatabase reader (`pyogrio`) that the checks do not. Anything the two jobs share lives in `status.py`, which imports nothing beyond `storage.py` and the standard library.
 
 
 ## Configuration
 
 Everything tunable lives in `config.yml` — layer identifiers, storage prefixes, retention counts, schedules, alert thresholds and notification routing. There are no magic numbers in the code.
 
-Values still marked `PLACEHOLDER` will be replaced with observed values after the baseline period, and should not be read as tuned.
+The reasoning for each value is in the comment beside it. If you change a value, base it on the history in the metrics files and update the comment.
 
 **No secrets belong in `config.yml`, ever.** It is committed to a public repository.
 
 
 ## Environment variables
 
-Secrets come from the environment only. The three stores below are independent — nothing propagates between them.
+Secrets come from the environment only. They are kept in three separate places — GitHub Actions secrets, the Jenkins credential store, and a developer's own machine — and nothing is copied between them.
 
-| Variable | Purpose | GitHub secret | Internal server |
+| Variable | Purpose | GitHub secret | Jenkins credential |
 |---|---|---|---|
-| `S3_NRS_ENDPOINT` | object storage endpoint | ✓ | ✓ |
-| `S3_GSS_GEODRIVE_KEY_ID` | object storage key | ✓ | ✓ |
-| `S3_GSS_GEODRIVE_SECRET_KEY` | object storage secret | ✓ | ✓ |
+| `S3_NRS_ENDPOINT` | object storage endpoint | ✓ | `wlw-s3-endpoint` |
+| `S3_GSS_GEODRIVE_KEY_ID` | object storage key | ✓ | `wlw-s3-key-id` |
+| `S3_GSS_GEODRIVE_SECRET_KEY` | object storage secret | ✓ | `wlw-s3-secret-key` |
 | `AGO_USERNAME_WINS` | ArcGIS Online account | ✓ | — |
 | `AGO_PASSWORD_WINS` | ArcGIS Online account | ✓ | — |
-| `SMTP_HOST` | mail relay | — | ✓ |
-| `SMTP_SENDER` | sender address | — | ✓ |
-| `ALERT_*` | recipient addresses, one variable per role | — | ✓ |
+| `SMTP_HOST` | mail relay | — | `wlw-smtp-host` |
+| `SMTP_SENDER` | sender address | — | `wlw-smtp-sender` |
+| `ALERT_DATA_OWNER` | data owner's address(es) | — | `wlw-alert-data-owner` |
+| `ALERT_SHARED_INBOX` | shared inbox address(es) | — | `wlw-alert-shared-inbox` |
+| `ALERT_DEVELOPER` | maintainer's address(es) | — | `wlw-alert-developer` |
+| `PYTHON` | path to the Python used by the Jenkins job | — | `wlw-notify-python` |
+| `AGO_USERNAME_RESTORE` / `AGO_PASSWORD_RESTORE` | restore tool only; set by hand for one session | never | — |
 
-Recipient addresses are held in environment variables rather than in `config.yml`; the configuration maps notification roles to variable names, so routing stays reviewable without publishing anyone's address.
+Recipient addresses are held in credentials rather than in `config.yml`. The configuration maps each notification role to a variable name, so routing can be reviewed without publishing anyone's address. **To change who receives alerts, update the `wlw-alert-*` credentials in Jenkins** (each can hold several addresses, separated by commas). No code or configuration change is needed.
 
 The NRS object storage is S3-compatible. `endpoint_url` must always be passed explicitly or the client will silently attempt to reach AWS.
-
-**Credential rotation:** schedule and owner *TO CONFIRM*.
 
 
 ## Local development
@@ -179,13 +184,15 @@ GitHub Actions cron is UTC and has no timezone support, so each slot is written 
     yearly/     2026/         promoted copy of a monthly set; never pruned automatically
     metrics/    2026-08-12.json
     status/     checks-2026-08-14T23:05:00Z.json
+    notify/     state.json       the notification job's record of what it has sent
+    code/       notify.py  config.yml  manifest.json   published for the Jenkins job
 ```
 
-Monthly and yearly artifacts are **promoted**, not re-exported — a server-side copy of a set that has already been validated and whose data check did not report a failure. Re-exporting would produce a different snapshot, and would add low-frequency scheduled jobs that fail silently.
+Monthly and yearly artifacts are **promoted**, not exported again — a server-side copy of a set that has already been validated and whose data check did not report a failure. Exporting again would produce a different snapshot, and would need extra scheduled jobs that could fail without anyone noticing.
 
-Promotion deliberately depends on the data check, not merely on a valid artifact. Artifact validation proves the file is intact; a faithful snapshot of corrupt data passes it cleanly. Without that rule, corrupt data could become the monthly baseline that every subsequent comparison is measured against.
+Promotion depends on the data check, not only on a valid artifact. Artifact validation proves the file is intact, but an exact copy of damaged data passes it too. Without the check, damaged data could become the monthly copy that later comparisons are measured against.
 
-Only a `DATA_FAIL` blocks it. A `WARN` is below the action threshold by definition, and a lesser data issue can go uncorrected for weeks — refusing to archive for that long would cost the month its copy over something nobody was acting on. The eligible outcomes are `promotion.promote_on` in `config.yml`.
+Only a `DATA_FAIL` blocks it. A `WARN` is below the level that needs action, and a smaller data issue can go uncorrected for weeks — refusing to archive all that time would cost the month its copy. The allowed results are `promotion.promote_on` in `config.yml`.
 
 The bucket is shared with other projects. Everything this project reads, writes, lists or deletes lives under its own prefix.
 

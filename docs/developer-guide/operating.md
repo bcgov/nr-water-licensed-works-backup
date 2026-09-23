@@ -8,31 +8,30 @@ nav_order: 3
 
 ## Reading a metrics file
 
-Written by every check run to `metrics/<date>.json`, one per layer. This is
-the full set of measurements, independent of whatever verdict was reached
-about them.
+Written by every check run that manages to collect its measurements (all
+runs except a `SYSTEM_FAIL`) to `metrics/<date>.json`: one file per day,
+with a section for each layer. It holds the full set of measurements,
+whatever the result was. The top of the file also records the status, the
+rules that failed, any validity findings, and which earlier files it was
+compared against.
 
-| Field | What it holds |
+| Field (per layer) | What it holds |
 |---|---|
 | `feature_count` | Live count, from the service — never the cached estimate. |
 | `extent` | The bounding box, from a live query. |
-| `spatial_bins`, `features_inside_grid`, `features_outside_grid` | Counts per grid cell, and the two-way split the grid partitions the layer into. |
+| `spatial_bins`, `features_inside_grid`, `features_outside_grid`, `objectids_outside_grid` | Counts per 50 km grid cell (cells with no features are left out), how many features are inside and outside the grid rectangle, and the OBJECTIDs of those outside. |
 | `total_length` | Lines only — total length in metres. |
-| `schema_fingerprint` | Field names, types, and coded-value domains. |
-| `missing_counts`, `missing_rates_percent` | How many features are blank in the two identifying fields. |
-| `value_counts`, `values_outside_domain` | Every works-type code in use, and which ones aren't in the defined domain. |
-| `absent_fields` | Any field the artifact or a prior run expected that the layer no longer has. |
-| `features_with_null_geometry`, `objectids_with_null_geometry` | Count and identifiers of features with no shape. |
+| `schema_fingerprint` | Field names and types, coded-value domains, and subtypes. |
+| `missing_counts`, `missing_rates_percent` | How many features have no value (NULL or empty) in `TWRK_TAG` and `FEATURE_CODE`. |
+| `value_counts`, `values_outside_domain` | Every works-type code in use with its count, and which codes aren't in the domain. |
+| `absent_fields` | Fields named in `config.yml` that the layer no longer has. |
+| `features_with_null_geometry`, `objectids_with_null_geometry` | Count and OBJECTIDs of features with no shape. |
+| `query_retries` | How many queries had to be retried. A rising number is an early sign the service is becoming unreliable. |
 
-**Three fields were added on 2026-09-08**, all from the same drill:
-`features_with_null_geometry` / `objectids_with_null_geometry` (a shape
-could be missing entirely and nothing previously measured that),
-`absent_fields` (a dropped field previously went unnoticed because a
-restore or schema change silently leaves a column out), and
-`missing_rates_percent` — renamed from an older, narrower field, because
-the query behind it now also counts blank strings, not only true nulls,
-which changed what the number means enough to rename it rather than let it
-keep an old name with new behaviour underneath.
+Metrics files from before 2026-09-08 use `null_counts` and
+`null_rates_percent` instead of the `missing_*` fields. Those counted NULL
+only, not empty strings, so the numbers are not comparable across that
+date.
 
 ## Reading a status object
 
@@ -42,7 +41,7 @@ opens a metrics file itself.
 
 | Field | What it holds |
 |---|---|
-| `run_id` | Also the object's key. Prefixed `backup-` or `checks-` — this prefix is load-bearing, since it's how a check status is told apart from a backup status when deciding what's eligible for monthly promotion. |
+| `run_id` | Also the object's key. Starts with `backup-` or `checks-`. Monthly promotion relies on this to tell a check result apart from a backup result, so never change the prefixes. |
 | `status` | One of `PASS`, `BASELINE`, `WARN`, `DATA_FAIL`, `SYSTEM_FAIL` — the complete set. |
 | `summary` | Written for a non-technical reader. This becomes the email body. |
 | `details` | The specifics behind the summary, including any validity finding. |
@@ -57,11 +56,13 @@ storage timeout is an operational problem, not a data anomaly — it should
 alert just as loudly, but it must never be treated as a verdict about the
 data. Only `DATA_FAIL` means the data itself looks wrong.
 
-This distinction is what a future Phase 2 (calling this check logic
-directly from the nightly staging push, to block the push on a bad day) is
-designed to rely on: fail closed on a data problem, fail open on a system
-problem. A flaky API must never be allowed to hold up the nightly push for
-a reason that has nothing to do with data quality.
+This distinction also matters for a possible future step, "Phase 2": the
+nightly staging script calling `checks.run_checks()` directly and holding
+back its push on a bad day. That script should stop the push on
+`DATA_FAIL` only. A `SYSTEM_FAIL` is a technical problem, and should never
+hold up the nightly push for a reason that has nothing to do with the data.
+`run_checks()` is written so it can be called that way: it writes no status
+object and assumes nothing about GitHub Actions.
 
 ## A third kind of failure: nothing happened at all
 
@@ -81,10 +82,23 @@ data.*
   checks that required environment variables are present, that
   authentication works, that the layer facts this project depends on still
   hold, and that object storage round-trips. Run this first when
-  diagnosing a `SYSTEM_FAIL`, or after a credential rotation.
-- **`run_checks.py --config path/to/config.yml`** — runs the check job
-  against any configuration, not only the default. Useful for testing
-  against something other than the production configuration.
+  diagnosing a `SYSTEM_FAIL`, or after a credential rotation. Run it on
+  your own machine rather than in a workflow, since error details are more
+  revealing there.
+- **Re-running a scheduled job** — in GitHub, open **Actions**, choose the
+  **Backup** or **Checks** workflow, and click **Run workflow**. This is the
+  safest way to re-run after a `SYSTEM_FAIL` has been fixed, because it
+  uses the same secrets and environment as the scheduled run.
+- **`run_checks.py --config path/to/config.yml`** and
+  **`run_backup.py --config ...`** — run a job from your own machine,
+  optionally against a different configuration (for example test copies of
+  the layers). A test configuration **must** use its own `storage.prefix`,
+  or its results will be mixed into the production history.
+- **The notification job, without sending** — in Jenkins, **Build with
+  Parameters** and tick `DRY_RUN`. It prints every message it would send
+  and records nothing. From a machine that can reach object storage,
+  `python jenkins/notify.py --dry-run --html-out preview/` does the same and
+  also saves each email as an HTML file to open in a browser.
 - **The test suite** — `pytest`. Check rules are tested as known-answer
   tests (a given metrics dict and threshold must produce a given status),
-  not with mocking frameworks. 271 tests pass as of 2026-09-08.
+  not with mocking frameworks. Run it before pushing any change.

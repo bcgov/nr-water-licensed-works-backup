@@ -30,7 +30,8 @@ classes, flat modules, and no magic numbers — every tunable value lives in
 
 - **Python 3.11**, dependencies pinned in `requirements.txt`.
 - **`arcgis`** for ArcGIS Online access, **`boto3`** for object storage,
-  **`PyYAML`** for configuration. Nothing else without a reason.
+  **`PyYAML`** for configuration, and **`pyogrio`** for reading the
+  exported file geodatabase during a backup. Nothing else without a reason.
 - **GitHub Actions** for the scheduled backup and check jobs.
 - **Jenkins**, on a separate internal server, for email notification only —
   see [How it runs]({{ site.baseurl }}{% link developer-guide/how-it-runs.md %})

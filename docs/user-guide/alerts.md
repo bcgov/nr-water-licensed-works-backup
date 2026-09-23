@@ -6,10 +6,11 @@ nav_order: 1
 
 # What arrives by email
 
-**Everything below goes to the data owner and to the Water Business shared
-inbox.**
+The data owner and the Water Business shared inbox always receive the same
+messages. The maintainer receives those too, plus the technical ones listed
+further down.
 
-## What reaches the data owner
+## What reaches the data owner and the shared inbox
 
 | | What it means |
 |---|---|
@@ -17,12 +18,13 @@ inbox.**
 | **A warning** | Something moved more than expected, but below the level that needs action — a bulk load, an area thinning out, fields going blank. |
 | **A record that cannot be right** | A feature whose coordinates place it outside British Columbia, or one with no shape at all. It names the affected records, and it appears on every message until they are corrected. |
 | **A weekly summary, Monday morning** | Confirmation the whole system is running, with the week's results. |
+| **"Resolved"** | A problem you were told about has cleared. |
 
 ## What stays with the maintainer
 
 | | Why |
 |---|---|
-| **A system failure** | Object storage timed out, or a sign-in failed. Nothing to do with the data itself. If it lasts more than a few days it reaches the data owner too, because at that point backups have stopped running. |
+| **A system failure** | Object storage timed out, or a sign-in failed. Nothing to do with the data itself. If it lasts three days it reaches the data owner and the shared inbox too, because at that point backups have stopped running. |
 | **A job that did not run** | The pipeline itself has stopped. The maintainer's to fix. |
 | **Housekeeping** | Old copies not being cleaned up, or a monthly copy not being created. |
 

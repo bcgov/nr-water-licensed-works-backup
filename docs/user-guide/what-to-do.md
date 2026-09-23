@@ -70,6 +70,26 @@ whichever message happens to carry the finding.
 It exists so that silence isn't the only sign the system is working.
 
 **Does this need action?** No. It's confirmation, not a call to action.
+If it ever lists a job as **overdue**, the maintainer has already been told.
+
+## "Resolved"
+
+**What it means.** A problem reported in an earlier message has cleared —
+the latest run found nothing wrong.
+
+**Does this need action?** No. It goes to everyone who received the
+original alert, so nobody is left thinking the problem is still open.
+
+## A job that has been failing for several days
+
+**What it means.** The backup or the daily check has not been able to run
+for a few days because of a technical problem (for example a sign-in or
+storage problem), not a problem with the data. While it lasts, no new
+backups are being taken. The maintainer has been alerted since the first
+day; this message goes to you as well because it has lasted this long.
+
+**Does this need action?** Not from you, unless you have not heard from the
+maintainer. You will receive a "Resolved" message when it is fixed.
 
 ## If something is unclear
 

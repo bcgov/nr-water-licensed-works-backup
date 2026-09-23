@@ -33,6 +33,16 @@ So, in order:
 - An ArcGIS Online account with edit rights on the target layer, its credentials in `AGO_USERNAME_RESTORE` and `AGO_PASSWORD_RESTORE`. The tool reads no other credentials — deliberately, so that a session set up to run the pipeline cannot run a restore.
 - The artifact and its manifest, downloaded to the machine you are working on: `<layer>.gdb.zip` and `manifest.json` from the same backup set. **They must be from the same set** — the manifest is what proves the artifact is intact, and one from a different day cannot.
 
+To list the backup sets and download one, with the object storage variables set (see the README) and from the repository folder:
+
+```
+python -c "import yaml, storage; s = storage.connect_to_storage(yaml.safe_load(open('config.yml'))); print('\n'.join(storage.list_keys(s, 'rotating/')))"
+
+python -c "import yaml, storage; s = storage.connect_to_storage(yaml.safe_load(open('config.yml'))); [storage.download_file(s, f'rotating/2026-09-18/{name}', f'restore_input/{name}') for name in ('points.gdb.zip', 'manifest.json')]"
+```
+
+Replace `rotating/2026-09-18/` with the set you picked (or `monthly/<month>/`, `yearly/<year>/`). This only reads from storage.
+
 ---
 
 ## The procedure
@@ -52,7 +62,7 @@ If the checksum does not match, stop and download the artifact again. There is n
 
 ### 1a. If it says the layer is missing a field, re-add it first
 
-**A restore puts the data back, not the schema.** `append` writes into whatever fields the layer currently has, so a field that was deleted stays deleted and its column comes back empty — and the run reports success either way. Measured on a test copy: 53,993 features restored, one dropped field still missing.
+**A restore puts the data back, not the schema.** `append` writes into whatever fields the layer currently has, so a field that was deleted stays deleted and its values are not restored — and without the check below the run would report success. Seen on a test copy: 53,993 features restored, one deleted field still missing.
 
 The tool checks this **before** it deletes anything and refuses:
 
@@ -115,7 +125,7 @@ The restore keeps the item ID, service URL, sharing, symbology and capabilities 
 
 ## If it fails part way
 
-**The dangerous moment is between the delete and the append**, and the tool is deliberately loud about it: if the append fails, the layer is empty and it says so, along with where the artifact is.
+**The risky moment is between the delete and the append.** If the append fails, the layer is empty, and the tool says so clearly, along with where the artifact is.
 
 To retry the append without deleting again:
 
@@ -141,8 +151,8 @@ If the delete itself fails or times out, the tool falls back to deleting in chun
 
 The layers have sync enabled, which means `truncate` is unavailable and the delete is a bulk `delete_features` call instead. That is why the delete step is the slow and least predictable part, and why the chunked fallback exists.
 
-The tool asks the service to preserve the GlobalIDs from the artifact. Nothing in this project depends on them.
+**Restored features get new OBJECTIDs.** Any OBJECTID noted before the restore will not match afterwards. The tool asks the service to keep the GlobalIDs from the artifact, but whether it does has not been confirmed. Nothing in this project depends on either.
 
-The upload uses `Folder.add`. The older `gis.content.add` is deprecated at `arcgis` 2.3.0 and removed at 3.0.0, and this tool is written to be run at an unknown future date from whatever Python environment is to hand — quite possibly an ArcGIS Pro conda environment that upgrades on its own schedule.
+The upload uses `Folder.add`. The older `gis.content.add` is deprecated in `arcgis` 2.3.0 and removed in 3.0.0, and this tool may be run later from an ArcGIS Pro environment with a newer `arcgis`.
 
-**Timings, measured on the restore drill at full scale:** points took 36 seconds; lines took under two minutes. The data operation is not the slow part of a recovery — deciding to do it is.
+**Timings, measured on full-size test copies:** points (about 54,000 features) took 36 seconds in total, of which the delete took six. For lines (about 142,000 features) the append took under two minutes; the delete was not timed at that size, and the chunked fallback has not yet been needed. The data operation is not the slow part of a recovery — deciding to do it is.

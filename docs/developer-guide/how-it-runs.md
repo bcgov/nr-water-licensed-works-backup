@@ -37,13 +37,14 @@ only the alert is delayed. Under a single-platform design, the same outage
 would mean the backup never ran at all.
 
 **The notification job's own code and configuration are published to
-object storage on every push** (`publish_notify_code.py`, wired to
+object storage on every push** to `main` that changes them
+(`publish_notify_code.py`, run by
 `.github/workflows/publish_notify_code.yml`), and the job downloads and
-checksum-verifies them at the start of every run. This exists because the
-servers that job runs on cannot always be relied on to fetch straight from
-GitHub — the details of why are internal network configuration, not
-something this guide needs to carry, but the practical effect is that the
-job's code never depends on a manual copy step and can't silently go stale.
+checksum-verifies them at the start of every run. This is needed because
+the Jenkins agents cannot reach GitHub directly. It means nobody has to
+copy files to the server by hand. Each Jenkins build log shows the commit
+the code was published from; if it ever lags behind `main`, check that the
+"Publish notify code" workflow is still running.
 
 ## Staleness, not just failure
 

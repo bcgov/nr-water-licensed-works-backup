@@ -34,10 +34,15 @@ everything else exactly as it is.
 ## What happens next
 
 The maintainer picks the most recent saved copy from before the problem —
-usually the most recent one whose own check passed — and runs the restore.
-It keeps the layer's identity: its web address, its sharing settings, and
-how it's styled all stay exactly as they are. Only the features themselves
-are replaced.
+usually the most recent one whose check that day did not find a data
+problem — and runs the restore. It keeps the layer's identity: its web
+address, its sharing settings, and how it's styled all stay exactly as they
+are. Only the features themselves are replaced.
+
+**Restored features get new OBJECTIDs.** Any OBJECTID noted before the
+restore — for example from an alert, or in a list of records to correct —
+will not match afterwards. Find the record again by its other attributes or
+its location.
 
 Restoring a layer with tens of thousands of features takes minutes, not
 hours, once it starts. The slow part of a recovery is deciding to do it,

@@ -14,6 +14,8 @@ of a run and passed explicitly to the functions that need it.
 
 | Section | Controls |
 |---|---|
+| `timezone` | The local timezone used for dates in file names and for schedules. |
+| `agol` | The ArcGIS Online address. |
 | `layers` | Item IDs and layer indexes for the lines and points services. |
 | `storage` | The bucket and this project's prefix within it. |
 | `backup` | Export timeouts and artifact validation. |
@@ -22,15 +24,30 @@ of a run and passed explicitly to the functions that need it.
 | `schedule` | The days and grace periods the notification job uses to judge a run overdue. |
 | `checks` | The spatial grid definition and other check mechanics. |
 | `thresholds` | Per-layer values that decide `PASS` / `WARN` / `DATA_FAIL`. |
+| `suppressions` | Temporarily switch off one rule for a planned, approved change. |
 | `notifications` | Routing: which outcome reaches which role. |
 | `logging` | Log verbosity. |
 
-**A tunable value's reasoning lives in the comment beside it, not in a
-separate document.** Several thresholds started as placeholders and were
-later replaced with values derived from measurement — read the comment
-before changing a number, since it usually explains what the value was
-set *from*, and changing it without updating that reasoning leaves the
-next reader with a number and no way to judge it.
+**A value's reasoning lives in the comment beside it.** Read the comment
+before changing a number, since it usually explains what the value was set
+*from*. When you change a value, update the comment too. The alert
+thresholds have been in use since August 2026; if one alerts too often on
+normal editing, or misses a real problem, adjust it using the history in
+the metrics files.
+
+Changes to `config.yml` reach the notification job automatically when they
+are pushed to `main` (see
+[How it runs]({{ site.baseurl }}{% link developer-guide/how-it-runs.md %})).
+
+**Suppressions** switch off one rule on one layer between two dates, for a
+planned and approved change (for example a bulk deletion that would
+otherwise raise a `DATA_FAIL`). The comment above `suppressions` in
+`config.yml` lists the valid rule names. After adding one, run `pytest`:
+`test_the_suppressions_in_config_yml_are_correct_and_current` checks that
+the rule and layer names are spelled correctly, both dates are present and
+in order, and a reason is given. A misspelled name would otherwise never
+match, and the alert would be sent anyway. The same test starts failing the
+day after a suppression's end date, as a reminder to remove it.
 
 The spatial grid definition (`checks.spatial_grid`) is the one setting that
 is explicitly **not** a threshold to tune: changing it invalidates every
@@ -65,3 +82,34 @@ Two things worth knowing that aren't obvious from the table alone:
   rather than the pipeline's own. Nothing that runs on a schedule reads
   those two variables, and nothing the restore tool reads is available to
   the scheduled pipeline.
+
+## Changing who receives alerts
+
+There are two separate settings:
+
+- **Who a role is** — the email addresses — is set in the Jenkins
+  credential store, in the project folder's credentials:
+
+  | Role | Jenkins credential (kind: Secret text) |
+  |---|---|
+  | `data_owner` | `wlw-alert-data-owner` |
+  | `shared_inbox` | `wlw-alert-shared-inbox` |
+  | `developer` | `wlw-alert-developer` |
+
+  Update the credential's secret value. Several addresses can be given,
+  separated by commas. The next hourly run uses the new value; no code
+  change, commit or restart is needed. The `developer` address also
+  receives Jenkins' own email if the notification job itself fails.
+
+- **Which alerts a role receives** is the `notifications.routing` table in
+  `config.yml`. Change it there and push to `main`.
+
+To check the routing without sending anything, run the Jenkins job with
+**Build with Parameters** and tick `DRY_RUN`. Addresses show as `****` in the
+build log (Jenkins hides credential values), but the `roles` line shows
+which roles each message would go to.
+
+The notification job remembers what it has already sent, and only emails
+when something changes. So after changing an address, the new recipient
+starts receiving messages from the next change onwards (or the next Monday
+summary) — not a copy of problems that were already reported.
