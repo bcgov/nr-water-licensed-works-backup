@@ -1,45 +1,39 @@
 """Daily integrity checks on the WATER_LICENSED_WORKS hosted feature layers.
 
-Runs late afternoon, after the day's editing and with time to act before the
-nightly staging push. One run collects a set of measurements from live
-queries, compares them against the metrics history, and returns a
-CheckResult whose status is one of PASS, BASELINE, WARN, DATA_FAIL or
-SYSTEM_FAIL.
+Runs every evening, after the day's editing and before the nightly push to
+the staging database. One run measures both layers with live queries,
+compares the measurements with earlier runs, and returns a CheckResult whose
+status is one of PASS, BASELINE, WARN, DATA_FAIL or SYSTEM_FAIL.
 
     python run_checks.py
 
-Read-only with respect to the production feature layers. This module
-authenticates, reads layer definitions and issues count, extent, statistic
-and envelope queries. It never deletes, appends to, updates, calculates or
-truncates a feature, and it holds no restore path of any kind. A failing
-check raises an alert and does nothing else - recovery is a manual decision
-made by the data owner.
+Read-only with respect to the production feature layers. This module signs
+in, reads layer definitions and runs count, extent, statistic and envelope
+queries. It never deletes, adds, updates, calculates or truncates a feature,
+and it has no restore code. A failed check sends an alert and does nothing
+else. Restoring is a manual decision made by the data owner.
 
-One thing it reports is not a comparison at all. A validity finding - a
-feature that could not be right on any day, whatever yesterday looked like -
-is carried in the run's details and never in its status, so that a
-known-bad record cannot block monthly promotion for as long as it goes
-uncorrected. DESIGN.md 7.6.1, and the section comment above
-outside_bc_finding.
+It also reports "validity findings": records that cannot be right on any
+day, such as a feature outside British Columbia. These are listed in the
+run's details but do not change its status, so a known bad record does not
+block monthly promotion while it waits to be corrected. See the "Validity
+findings" section below.
 
-Three constraints shape what is here.
+How this module is organised:
 
-run_checks(config) must be importable and callable from outside this
-repository. Phase 2 calls it from the staging script on the NRIDS server, so
-nothing here may assume GitHub Actions, and nothing may import arcpy.
+- run_checks(config) can be called from outside this repository (for
+  example by the nightly staging script, if it is ever changed to run the
+  checks before it pushes - "Phase 2"). So nothing here assumes GitHub
+  Actions, and nothing imports arcpy.
 
-For the same reason this module must not import backup.py, which pulls in
-pyogrio to read a File Geodatabase. That dependency has no business on the
-NRIDS server, so the handful of helpers the two jobs share live in status.py,
-which both can import because it is standard library and storage.py.
+- This module must not import backup.py, which needs pyogrio (GDAL) to read
+  File Geodatabases. Helpers both jobs need are in status.py instead.
 
-Every AGOL call lives in one of the thin query functions below, each doing
-nothing but issue a query and return a plain Python value. The rule
-functions further down operate only on those values and on dicts loaded from
-storage, never on an arcgis object. If the transport ever has to change,
-that is a handful of functions rather than a rewrite - and it is what makes
-the rules testable against hand-written fixtures, which DESIGN.md 12 treats
-as a requirement rather than a nicety.
+- Every ArcGIS Online call is in one of the small query functions near the
+  top. Each one runs a query and returns a plain Python value. The rule
+  functions further down only work with those plain values, never with
+  arcgis objects, which is what lets tests/test_checks.py test every rule
+  with hand-written data.
 
 Needs config.yml, the AGOL credentials and the object storage credentials.
 """
@@ -57,8 +51,8 @@ from dataclasses import dataclass
 from arcgis.gis import GIS
 
 import storage
-# Shared with backup.py, which cannot be imported here - see the module
-# docstring. status.py carries these so that one edit is one edit.
+# Shared with backup.py, which cannot be imported here (see the module
+# docstring).
 from status import (
     local_date_stamp,
     resolve_code_version,
@@ -70,60 +64,42 @@ from status import (
 
 logger = logging.getLogger("checks")
 
-# Bumped if the shape of a metrics file changes, so that a future reader can
-# tell an old file from a malformed one.
+# Increase this if the structure of a metrics file changes, so a later reader
+# can tell an older file from a broken one.
 METRICS_VERSION = 1
 
-# A status recorded against a run whose measurements are trustworthy enough
-# to compare a later run against. DATA_FAIL is deliberately absent: DESIGN.md
-# 7.3 compares against the previous *successful* day, because comparing
-# tomorrow against today's anomaly is how a mass deletion becomes the new
-# normal overnight and the alert stops firing.
+# Results of earlier runs that are safe to compare against. DATA_FAIL is left
+# out on purpose: if today were compared against a day with a mass deletion,
+# the deletion would look normal and the alert would stop.
 COMPARABLE_STATUSES = ("PASS", "WARN", "BASELINE")
 
-# These layers are edited through QuickWins while the check is running, and
-# the measurements below are separate queries with no snapshot between them.
-# A feature or two of disagreement between two counts is a concurrent edit; a
-# large disagreement means a query is malformed and no number from it can be
-# trusted. Same value and same reasoning as preflight.py.
+# The layers can be edited while the check runs, and each measurement is a
+# separate query. So two counts that should match can differ by a feature or
+# two. A bigger difference means a query is wrong, and the run stops. The same
+# value is used in preflight.py.
 LIVE_EDIT_TOLERANCE = 5
 
-# A spatial bin alert names the cells that changed. Past a handful the list
-# stops being something a person can act on and starts being a wall of text
-# in an email, so the rest are summarised as a count.
+# A spatial grid alert names the cells that changed. Beyond a handful the
+# rest are summarised as a count, to keep the email readable.
 MAX_CELLS_NAMED = 5
 
-# The same idea for the validity finding below, at twice the number. The
-# OBJECTIDs are what the recipient actually works from - they are the whole
-# point of that alert, because whoever reads it is whoever would correct the
-# records - so more of them earns its place where more cell names would not,
-# and ten short integers still fit on one line.
+# How many OBJECTIDs a validity finding names. These are what the person
+# correcting the records works from, so a few more are listed than cells.
 MAX_OBJECTIDS_NAMED = 10
 
-# groupByFieldsForStatistics returns one row per distinct value, and a null
-# comes back as JSON null. Rendered as this rather than through str(), which
-# would turn it into the string "None" and make it indistinguishable from a
-# feature code that happened to read "None".
+# How a null value is shown in the value counts. str(None) would give "None",
+# which could be confused with a real code spelled "None".
 NULL_VALUE_LABEL = "(null)"
 
-# The polyline length field. Named here rather than in config.yml because it
-# is a property of the geometry type and not a setting anyone would tune:
-# config records whether a layer has one at all (has_length_field), and the
-# services name it this when they do.
+# The length field on polyline layers. config.yml only says whether a layer
+# has one (has_length_field); the name itself is set by ArcGIS Online.
 LENGTH_FIELD = "Shape__Length"
 
-# How a feature with no geometry is found, on both layers.
-#
-# Measured against both production services on 2026-09-08, and it earns the
-# hard-coding: `Shape IS NULL` and `Shape IS NOT NULL` come back to the live
-# feature count exactly on lines AND on points, so the clause partitions the
-# layer rather than merely returning a plausible number. DESIGN.md 7.6.2
-# proposed `Shape__Length IS NULL`, which works on lines and is rejected as an
-# invalid field on points, leaving that layer unmeasurable - this covers both.
-#
-# Not in config.yml because it is not a setting: it names how the service
-# represents an absent geometry, which is a fact about the ArcGIS REST API
-# and not something a maintainer would tune.
+# Finds features with no geometry. Works on both layers: on each one,
+# `Shape IS NULL` plus `Shape IS NOT NULL` adds up exactly to the feature
+# count. (`Shape__Length IS NULL` would not work, because points has no
+# length field.) This describes how ArcGIS stores a missing shape, so it is
+# not a setting in config.yml.
 NULL_GEOMETRY_WHERE = "Shape IS NULL"
 
 
@@ -131,15 +107,15 @@ NULL_GEOMETRY_WHERE = "Shape IS NULL"
 class CheckResult:
     """The outcome of one check run.
 
-    status is one of the five in DESIGN.md 7.1 and nothing else. The check
-    job is the only thing that produces the whole set: promotion in backup.py
-    and the routing table in jenkins/notify.py both switch on these values,
-    so a sixth cannot be introduced without changing both.
+    status is one of PASS, BASELINE, WARN, DATA_FAIL or SYSTEM_FAIL. Monthly
+    promotion in backup.py and the routing table used by jenkins/notify.py
+    both depend on these exact values, so adding a new one means changing
+    both.
 
     summary is one line written for a non-technical reader, because it
     becomes the body of the alert email.
 
-    metrics is what gets written to metrics/<date>.json, and is empty when the
+    metrics is what gets written to metrics/<date>.json. It is empty when the
     run failed before it had a complete set of measurements.
     """
 
@@ -156,13 +132,13 @@ class CheckResult:
 class Violation:
     """One rule that was broken.
 
-    severity is FAIL or WARN, taken from config.yml rather than decided here,
-    because only FAIL gates the nightly push in Phase 2.
+    severity is FAIL or WARN, taken from config.yml. Any FAIL makes the run a
+    DATA_FAIL; otherwise any WARN makes it a WARN.
 
-    comparison records what the measurement was judged against - the previous
-    day, the 30-day median, the monthly anchor, or nothing at all for a rule
-    that needs no history. An alert that says a count fell 12% is not
-    actionable until the reader knows 12% against what.
+    comparison records what the measurement was compared with: the previous
+    check, the 30-day median, the monthly copy, or "absolute" for a rule that
+    needs no history. "The count fell 12%" is only useful if the reader knows
+    what it fell from.
     """
 
     layer: str
@@ -173,10 +149,10 @@ class Violation:
 
 
 # ---------------------------------------------------------------------------
-# Thin query functions
+# Query functions
 #
-# One per metric. Each issues a query and returns a plain value. No rule
-# logic below this line touches an arcgis object.
+# One per measurement. Each runs a query and returns a plain value. The rule
+# functions further down never use arcgis objects directly.
 # ---------------------------------------------------------------------------
 
 
@@ -202,34 +178,22 @@ def open_layer(gis, layer_config):
 
 
 def attempt_query(description, call, retries=None):
-    """Run one query against the service, and ask a second time if it fails.
+    """Run one query, and try once more if it fails.
 
-    Written 2026-09-03, after two check runs died mid-collection on
-    `HTTP 400, Unable to perform query`. Walking all 1,020 points cells with a
-    retry measured the fault: 6 failed, 6 recovered on the first retry, and
-    they were scattered across the grid on an afternoon when the service was
-    also running at 0.28 s per query against a normal 0.16 s. Transient, and
-    not a bad cell.
+    The service occasionally rejects a single query with
+    "HTTP 400, Unable to perform query". In testing, about 6 of every 1,000
+    grid queries failed this way, and all of them worked on an immediate
+    second try. A run makes about 2,040 queries and any single failure
+    stops the whole run, so without a retry most runs would fail.
 
-    A run makes about 2,040 of these. At the measured 0.6% the odds of
-    finishing one cleanly were roughly 1 in 250,000, and any single failure
-    discards the whole run - SYSTEM_FAIL, no metrics file, and a gap in the
-    next day's comparison. Production has not been bitten yet, in 26 runs.
+    One immediate retry, with no delay, because that was enough every time
+    it was tested. If the second try also fails, the error is raised as
+    normal: a service that fails twice in a row is having an outage, and the
+    run should stop rather than record numbers it cannot trust.
 
-    ONE RETRY, WITH NO DELAY, AND NO BACKOFF. Six of six recovered on the
-    first immediate attempt, so that is what is written here: the
-    implementation plan asks for complexity when a failure has been observed
-    and not before, and a backoff would be inventing a second problem nobody
-    has seen. If the second attempt fails as well, this raises exactly as the
-    call did before - a service that fails twice running is an outage, and the
-    run should refuse to record numbers rather than paper over it.
-
-    `retries` is a list the caller owns and this appends to, so that a run can
-    record how much retrying it took. A run needing six retries is telling you
-    the service is degrading well before the day it fails outright, and that
-    belongs in the metrics file next to everything else measured. Passed
-    explicitly rather than kept in a module-level counter, which would be
-    state hiding in the module.
+    `retries` is a list owned by the caller. Each retry adds an entry, and
+    the total is saved in the metrics file. A rising number of retries is an
+    early sign the service is getting less reliable.
     """
     try:
         return call()
@@ -245,9 +209,9 @@ def attempt_query(description, call, retries=None):
 def query_feature_count(layer, retries=None):
     """How many features the layer holds, right now.
 
-    Live rather than the cached property: infoInEstimates declares the cached
-    count an estimate, and every threshold in config.yml is calibrated
-    against real counts.
+    A live query rather than the cached layer property, which the service
+    marks as an estimate (infoInEstimates). The thresholds in config.yml are
+    based on real counts.
     """
     return int(attempt_query(
         "feature count", lambda: layer.query(where="1=1", return_count_only=True), retries
@@ -257,17 +221,10 @@ def query_feature_count(layer, retries=None):
 def query_extent(layer, retries=None):
     """The live bounding box, as a plain dict of four numbers.
 
-    There is deliberately no centroid alongside this. DESIGN.md 7.2 lists a
-    CentroidAggregate metric to catch a distribution shift that extent misses,
-    and on these services it cannot: measured on both layers 2026-08-14, the
-    statistic returns the centre of the aggregate envelope rather than the
-    mean of the feature coordinates, reproducing (xmin + xmax) / 2 and
-    (ymin + ymax) / 2 to within 2e-8. It is the extent restated, so recording
-    it would put a number in every metrics file that looks like an
-    independent spatial signal and is not - which during the baseline period
-    is worse than not having it, and is the exact failure this project keeps
-    being bitten by. The fixed grid below is what actually covers localized
-    change. Any stored extent yields the centre if it is ever wanted.
+    There is no centroid measurement. On these services the centroid
+    statistic returns the centre of the bounding box, not the average
+    position of the features, so it adds nothing the extent does not already
+    give. The spatial grid below is what detects changes in one area.
     """
     extent = attempt_query(
         "extent", lambda: layer.query(where="1=1", return_extent_only=True), retries
@@ -278,10 +235,9 @@ def query_extent(layer, retries=None):
 def query_total_length(layer, length_field, retries=None):
     """Sum of the shape length field, in planar metres.
 
-    Metres because these services report geometryProperties.units as
-    esriMeters in BC Albers, so this needs no conversion. Lines only - points
-    carry no Shape__Length, which is what has_length_field in config.yml
-    records.
+    The layers are in BC Albers, which uses metres, so no conversion is
+    needed. Lines only: points has no Shape__Length field (has_length_field
+    is false for points in config.yml).
     """
     result = attempt_query("total length", lambda: layer.query(
         where="1=1",
@@ -302,22 +258,14 @@ def query_total_length(layer, length_field, retries=None):
 def query_missing_count(layer, field_name, retries=None):
     """How many features have no usable value in this field.
 
-    NULL OR EMPTY STRING, and the second half is the one that matters. This
-    asked `IS NULL` alone until 2026-09-08, and on these services the
-    dominant representation of a missing value is the empty string: points
-    TWRK_TAG reported 9.25% null against 49.99% actually missing, and lines
-    4.89% against 39.84%. Half the points layer has no works tag and the
-    check reported nine percent.
+    Counts both NULL and empty string. On these layers a missing value is
+    usually stored as an empty string, not NULL. Blanking a text field with
+    Calculate Field in ArcGIS Pro also writes an empty string, and that is
+    one of the mistakes this check is meant to catch. Counting NULL alone
+    would miss most missing values.
 
-    That made the rule blind to the exact failure it exists for. DESIGN.md
-    7.2 gives it the target "failed field calculation", and Calculate Field
-    in ArcGIS Pro blanks a text field by writing an empty string - which is
-    what drill scenario 7 did, by accident, with the ordinary tool a person
-    would reach for. 3,068 records lost their works tag and this metric moved
-    by zero. DESIGN.md 7.6.3.
-
-    `= ''` and `= ' '` return identical counts on these services, so the SQL
-    layer is ignoring trailing spaces and blanks are one set rather than two.
+    On these services `= ''` and `= ' '` return the same count (trailing
+    spaces are ignored), so one comparison covers both.
     """
     return int(attempt_query(
         f"missing count on {field_name}",
@@ -332,18 +280,15 @@ def query_missing_count(layer, field_name, retries=None):
 def query_value_counts(layer, field_name, feature_count, retries=None):
     """How many features carry each distinct value of a field.
 
-    Collected with groupByFieldsForStatistics rather than
-    returnDistinctValues, for a reason worth recording. The arcgis wrapper's
-    query(return_distinct_values=True) does not apply the distinct at all
-    against these services - it came back with 6,717 rows for a field holding
-    29 distinct values, no error and no warning. The raw REST parameter works
-    correctly, but grouping is better still: it returns the same distinct
-    values *and* a count per value whose total has to come back to the live
-    feature count, so the query proves itself on every run.
+    Uses a raw REST query with groupByFieldsForStatistics. The arcgis
+    package's query(return_distinct_values=True) does not work on these
+    services: it returned 6,717 rows for a field with 29 distinct values,
+    with no error. Grouping returns each value with its count, and the
+    counts must add up to the feature count, which proves the answer is
+    complete.
 
-    That guard also covers truncation. maxRecordCount is 1,000 on both
-    layers, so a schema change that exploded the number of distinct values
-    would silently return a short answer; a short answer cannot sum to the
+    The same check catches a cut-off answer: the services return at most
+    1,000 rows (maxRecordCount), and a short answer cannot add up to the
     total.
     """
     response = attempt_query(f"value counts on {field_name}", lambda: layer._con.post(
@@ -384,12 +329,11 @@ def count_in_envelope(layer, bounds, wkid, spatial_rel="esriSpatialRelIntersects
                       retries=None):
     """Count the features touching a rectangle.
 
-    One definition, used by every envelope query here, because the filter
-    shape is the easy thing to get wrong: the geometry has to be a JSON
-    *string* inside the filter, and the server has to be told the rectangle's
-    spatial reference with inSR. Get either wrong and the query returns a
-    plausible number rather than an error, which is the failure this whole
-    project is most wary of.
+    Every envelope query here goes through this one function, because the
+    filter is easy to get wrong: the geometry must be a JSON *string* inside
+    the filter, and inSR must give the rectangle's spatial reference. If
+    either is wrong, the query returns a believable but wrong number instead
+    of an error.
     """
     envelope = {
         "xmin": bounds["xmin"], "ymin": bounds["ymin"],
@@ -411,14 +355,11 @@ def count_in_envelope(layer, bounds, wkid, spatial_rel="esriSpatialRelIntersects
 def query_null_geometry_count(layer, retries=None):
     """How many features the layer holds that have no geometry at all.
 
-    Measured in its own right rather than inferred from the grid partition,
-    which is the difference that makes the guard below still work. A feature
-    with no geometry is counted by `where=1=1` and matched by neither
-    spatial predicate, so it moves inside-plus-outside away from the layer
-    total by exactly one - indistinguishable, from the drift alone, from a
-    malformed geometry filter. Subtracting a separately measured number keeps
-    the guard able to fail loudly on the second while accounting for the
-    first. DESIGN.md 7.6.2.
+    A feature with no geometry is counted in the layer total but is neither
+    inside nor outside any rectangle. Without this count, such features
+    would look like a broken geometry filter to the partition check in
+    assert_grid_partitions_layer. Counting them separately lets that check
+    subtract them and still catch a real filter problem.
     """
     return int(attempt_query(
         "null geometry count",
@@ -430,11 +371,9 @@ def query_null_geometry_count(layer, retries=None):
 def query_null_geometry_objectids(layer, retries=None):
     """Which features have no geometry, by OBJECTID.
 
-    Raw REST for the same reason the disjoint identifiers are: returnIdsOnly
-    is not subject to maxRecordCount, the response shape is checked rather
-    than assumed, and the caller compares the number of identifiers against
-    the count it already has. An alert saying "3 features have no geometry"
-    is worth much less to whoever would correct them than one saying which.
+    A raw REST query, for the same reasons as
+    query_objectids_outside_envelope. The alert names the features so that
+    whoever corrects them knows which ones to fix.
     """
     response = attempt_query("objectids with null geometry", lambda: layer._con.post(
         f"{layer.url}/query",
@@ -457,19 +396,14 @@ def query_null_geometry_objectids(layer, retries=None):
 def query_objectids_outside_envelope(layer, bounds, wkid, retries=None):
     """The OBJECTIDs of the features that fall outside the envelope entirely.
 
-    The count of them is already collected - it is the disjoint half of the
-    grid partition below - and this asks the same question again for the
-    identifiers, because a validity alert that says "2 features are outside
-    British Columbia" is worth much less to the person who would correct them
-    than one that says which two.
+    The count is already known from the grid check; this gets the IDs so the
+    alert can say which features to correct.
 
-    Issued as a raw REST call for the same reason query_value_counts is: the
-    arcgis wrapper has twice now returned a well-formed wrong answer from a
-    query parameter this project depends on, so the parameter that matters
-    here goes to the service directly and the response shape is checked
-    rather than assumed. returnIdsOnly is not subject to maxRecordCount, and
-    the caller compares the number of identifiers against the count it
-    already has, so a short answer cannot pass unnoticed.
+    A raw REST query rather than the arcgis package, which has returned
+    wrong answers for some query options on these services (see
+    query_value_counts). The response is checked for the objectIds field.
+    returnIdsOnly is not limited by maxRecordCount, and the caller checks
+    that the number of IDs matches the count, so a short answer is caught.
     """
     envelope = {
         "xmin": bounds["xmin"], "ymin": bounds["ymin"],
@@ -501,17 +435,14 @@ def query_objectids_outside_envelope(layer, bounds, wkid, retries=None):
 def grid_cells(grid):
     """The fixed grid, as a list of (cell_id, bounds) pairs.
 
-    The grid is anchored to the envelope in config.yml and is deliberately
-    NOT derived from the live data extent: the two uncorrected point records
-    in DESIGN.md 4 put the points extent 4,000 km west, which would generate
-    a grid spanning the Pacific. Fixed anchoring is also what makes a cell
-    mean the same place between runs, which is the entire basis of the
-    comparison - the grid is structural, not a threshold, and changing it
-    invalidates every stored metrics file.
+    The grid uses the fixed rectangle in config.yml, NOT the live data
+    extent. A couple of bad records far outside BC would otherwise stretch
+    the grid over the Pacific. A fixed grid also means each cell covers the
+    same area on every run, which is what makes the counts comparable.
+    Changing the grid makes every stored metrics file incomparable.
 
-    A cell is identified by its south-west corner in BC Albers kilometres, so
-    that '1450_600' is somewhere a maintainer can find on a map rather than
-    an opaque index.
+    A cell is named by its south-west corner in BC Albers kilometres (for
+    example '1450_600'), so it can be found on a map.
     """
     size = grid["cell_size_metres"]
     cells = []
@@ -531,17 +462,14 @@ def grid_cells(grid):
 def query_spatial_bins(layer, grid, layer_key, retries=None):
     """Count the features in every cell of the fixed grid.
 
-    Geohash binning, which this check was originally designed around, does
-    not exist on these services - queryBins bins on numeric and date fields
-    only, and although the layers advertise supportsLod with geohash they
-    carry no lodInfos and reject every lod value (DESIGN.md 7.2.1). So the
-    grid is ours: 1,020 cells at the configured 50 km, one count query each,
-    measured at about 2.8 minutes per layer.
+    ArcGIS Online has no built-in spatial binning that works on these
+    services (geohash binning is advertised but rejected), so the grid is
+    built here: 1,020 cells of 50 km, one count query each, about 3 minutes
+    per layer.
 
-    Only populated cells are returned. Roughly 30% of the grid holds anything
-    at this cell size, so storing the empty 70% every day would triple the
-    size of the metrics history to record that nothing is somewhere nothing
-    has ever been. A cell absent from the result held no features.
+    Only cells with features are returned. About 70% of the grid is always
+    empty, and storing those zeros every day would triple the size of the
+    metrics files. A cell missing from the result had no features.
     """
     cells = grid_cells(grid)
     started = time.time()
@@ -563,43 +491,31 @@ def query_spatial_bins(layer, grid, layer_key, retries=None):
 
 def assert_grid_partitions_layer(layer, layer_key, spatial_bins, feature_count, grid,
                                  null_geometry_count=0, retries=None):
-    """The known-answer guard, run on every pass before anything is recorded.
+    """Sanity check on the grid counts, run on every pass before anything is
+    recorded. If it fails, the run stops and nothing is saved.
 
-    This is what makes the grid numbers trustworthy, and DESIGN.md 7.2.2
-    makes it a requirement rather than a refinement. Two things have to hold.
+    Two things must be true:
 
-    The cells tile the grid envelope exactly, so their counts must add back
-    up to a single count taken over the whole envelope. Points land on it
-    exactly. A polyline crossing a cell boundary is counted in both cells, so
-    lines come in slightly over - 0.51% when measured at 50 km - which is why
-    the tolerance is one-sided: coming in *under* the envelope total is
-    impossible under a correct filter and always means the filter is wrong.
+    1. The cells cover the grid rectangle exactly, so the cell counts must
+       add up to one count taken over the whole rectangle. For points they
+       match exactly. A line that crosses a cell edge is counted in both
+       cells, so lines come out slightly higher (about 0.5% at 50 km). That
+       is why the tolerance only allows the total to be *over*: coming out
+       *under* always means the geometry filter is wrong.
 
-    And intersects plus disjoint must partition the layer, so those two have
-    to come back to the live feature count. That is the check that
-    independently re-derives how many features sit outside the grid entirely,
-    by a completely different route from the extent query - on points it is
-    the two known bad records of DESIGN.md 4, every time.
+    2. Every feature with a geometry is either inside the rectangle or
+       outside it, so those two counts must add up to the feature count
+       (minus the features that have no geometry at all). This also gives
+       the number of features outside the grid, which is reported as a
+       validity finding.
 
-    THE FEATURES COMPARED AGAINST ARE THE ONES THAT HAVE A GEOMETRY, which
-    is the whole of the change made on 2026-09-08. A feature with no geometry
-    is counted by the layer and matched by neither spatial predicate, so each
-    one moved this sum by exactly one and the difference was absorbed by
-    LIVE_EDIT_TOLERANCE - a tolerance written to allow for edits landing
-    between two queries, which had quietly acquired a second job nobody
-    decided on. At six such features it stopped absorbing and the run raised,
-    reporting SYSTEM_FAIL and writing no metrics at all, with a message that
-    sent the reader to the query code when the fault was in the data. Lines
-    stood at three on 2026-09-01. DESIGN.md 7.6.2.
+    Features with no geometry are subtracted using their own count, rather
+    than by widening LIVE_EDIT_TOLERANCE. The tolerance is only there for
+    edits made while the check runs; making it wider would also hide a
+    broken geometry filter, which is what this check exists to catch.
 
-    Subtracted from a separately measured count rather than covered by a
-    wider tolerance, deliberately. This guard has caught three well-formed
-    wrong answers already (DESIGN.md 12) and its whole value is that it fails
-    loudly on a malformed filter. Widening it to swallow a data defect would
-    widen it to swallow those too.
-
-    Returns the envelope total and the number of features outside the grid,
-    both recorded as metrics in their own right.
+    Returns the count inside the rectangle and the count outside it. Both are
+    saved as metrics.
     """
     tolerance_percent = grid["max_sum_overcount_percent"]
     inside = count_in_envelope(layer, grid, grid["wkid"], retries=retries)
@@ -610,9 +526,8 @@ def assert_grid_partitions_layer(layer, layer_key, spatial_bins, feature_count, 
     features_with_geometry = feature_count - null_geometry_count
     partition_drift = abs((inside + outside) - features_with_geometry)
     if partition_drift > LIVE_EDIT_TOLERANCE:
-        # The null geometry count is named in the message because it is part
-        # of the arithmetic the reader is being asked to trust, and because
-        # its absence is what used to send them to the wrong place.
+        # The message shows all the numbers used, including the features with
+        # no geometry, so the reader can see where the difference comes from.
         raise RuntimeError(
             f"The {layer_key} geometry filter is not returning a partition: "
             f"inside the grid {inside:,} plus outside {outside:,} is "
@@ -663,27 +578,18 @@ def assert_grid_partitions_layer(layer, layer_key, spatial_bins, feature_count, 
 
 
 def checked_objectids(layer_key, object_ids, expected, what):
-    """The identifiers to record for a set of features already counted.
+    """The OBJECTIDs to record for a group of features that was also counted.
 
-    A known-answer guard, and it is here rather than inside the queries above
-    because it is arithmetic and not transport - which also makes it testable
-    against hand-written values, where anything issuing a query is not.
+    The IDs and the count come from two different queries. If they disagree
+    by more than LIVE_EDIT_TOLERANCE, one of them is wrong, so the run stops
+    rather than naming the wrong records.
 
-    The identifiers and the count always come from two different queries. Two
-    measurements of the same thing that disagree mean one of them is wrong,
-    and a plausible wrong number is the failure this project has hit three
-    times (DESIGN.md 12), so the run stops rather than naming records that
-    may not be the offending ones. The tolerance is the usual one - these
-    layers are edited while the check is running and the two queries are
-    moments apart.
+    Only the first MAX_OBJECTIDS_NAMED are kept. The count is the
+    measurement; the IDs are for the person correcting the records.
 
-    Only as many as an alert will name are kept. The count is the metric;
-    this is the part a person acts on, and a metrics file is not the place to
-    accumulate an unbounded list.
-
-    Used for the features outside the grid envelope and, since 2026-09-08,
-    for the features with no geometry. One guard rather than two, so that the
-    second condition cannot be given a weaker one by accident.
+    Used for features outside the grid and for features with no geometry.
+    Kept separate from the query functions so it can be tested with
+    hand-written values.
     """
     if abs(len(object_ids) - expected) > LIVE_EDIT_TOLERANCE:
         raise RuntimeError(
@@ -698,17 +604,16 @@ def checked_objectids(layer_key, object_ids, expected, what):
 def collect_layer_metrics(gis, layer_key, layer_config, config):
     """Every measurement for one layer, all from live queries.
 
-    Ordered so that the cheap scalar metrics are in hand before the 1,020
-    grid queries, which are most of the run time. The grid guard raises
-    rather than returning, so a run whose spatial numbers cannot be trusted
-    never reaches the point of writing a metrics file.
+    The quick measurements come first, then the 1,020 grid queries, which
+    take most of the time. If the grid sanity check fails it raises an
+    error, so a run with untrustworthy numbers never writes a metrics file.
     """
     layer = open_layer(gis, layer_config)
     grid = config["checks"]["spatial_grid"]
     logger.info("%s: collecting metrics", layer_key)
 
-    # Every query below appends to this when it had to ask the service a
-    # second time, so a run records how much retrying it took (7.6.4).
+    # Each query adds an entry here when it had to be retried (see
+    # attempt_query), so the run records how many retries it needed.
     retries = []
 
     feature_count = query_feature_count(layer, retries)
@@ -719,9 +624,8 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
         "feature_count": feature_count,
     }
 
-    # Everything below assumes there is something to measure. An empty layer
-    # is a data emergency rather than a set of interesting statistics, and
-    # every rate and percentage here would divide by zero.
+    # Everything below needs at least one feature: every rate would divide by
+    # zero. An empty layer is reported by the zero_features rule instead.
     if feature_count == 0:
         logger.error("%s: the layer reports zero features", layer_key)
         metrics["schema_fingerprint"] = schema_fingerprint(layer.properties)
@@ -731,35 +635,21 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
     metrics["extent"] = query_extent(layer, retries)
     metrics["schema_fingerprint"] = schema_fingerprint(layer.properties)
 
-    # A layer-wide "something changed" signal with no attribution or volume,
-    # because editor tracking is off on both services. Phase 2 uses it as the
-    # time-of-check / time-of-use guard described in DESIGN.md 13.
+    # The time of the last edit to the layer. Editor tracking is off, so this
+    # says only that something changed, not who changed it or how much. It
+    # is recorded so a later step can tell whether the layer was edited after
+    # the check ran.
     last_edit = layer.properties.get("editingInfo", {}).get("lastEditDate")
     metrics["last_edit_utc"] = utc_stamp(
         datetime.datetime.fromtimestamp(last_edit / 1000, datetime.timezone.utc)
     ) if last_edit else None
 
-    # Every per-field query below asks about a field the layer actually has,
-    # rather than about a name in config.yml.
-    #
-    # Deleting a field used to abort the whole collection. The service
-    # rejects `<field> IS NULL` on a field that is gone, the exception left
-    # the run reporting SYSTEM_FAIL, and the schema fingerprint taken a few
-    # lines above - which names the missing field exactly - was thrown away
-    # with every other measurement. So a schema change was reported to the
-    # developer instead of to the data owner, recorded nothing, and repeated
-    # every day until somebody noticed.
-    #
-    # It also failed open, which is the half with a consequence. Phase 2's
-    # staging script aborts on DATA_FAIL only, because a transient API error
-    # must not halt the nightly push - so a dropped field misclassified as
-    # SYSTEM_FAIL would let that push proceed with the check blind, which is
-    # the one thing "fail open on system" was written to be safe about.
-    #
-    # An absent field is a known, nameable state and not an untrustworthy
-    # measurement, so nothing is guarded here: it is recorded and left to the
-    # schema rule, which reports it as the schema change it is and names it.
-    # DESIGN.md 7.6.5.
+    # Only query fields the layer actually has. A field named in config.yml
+    # may have been deleted from the layer, and querying it would make the
+    # service reject the query and stop the whole run as a SYSTEM_FAIL. That
+    # would hide what really happened, which is a schema change. So missing
+    # fields are recorded in absent_fields and skipped, and the schema rule
+    # reports the change as a DATA_FAIL that names the field.
     layer_fields = {field["name"] for field in metrics["schema_fingerprint"]["fields"]}
     configured_fields = list(layer_config["missing_check_fields"])
     configured_fields.append(layer_config["distinct_value_field"])
@@ -778,10 +668,7 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
     if layer_config["has_length_field"] and LENGTH_FIELD in layer_fields:
         metrics["total_length"] = query_total_length(layer, LENGTH_FIELD, retries)
 
-    # Named for what they measure - a value that is missing, by null or by
-    # blank string - rather than for the SQL that used to be issued. The
-    # names moved with the query on 2026-09-08, because a metric called
-    # null_counts that counts blanks is how this went unnoticed for a month.
+    # "Missing" means NULL or an empty string (see query_missing_count).
     metrics["missing_counts"] = {
         field_name: query_missing_count(layer, field_name, retries)
         for field_name in layer_config["missing_check_fields"]
@@ -792,31 +679,22 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
         for field_name, count in metrics["missing_counts"].items()
     }
 
-    # Measured every run and ruled on by nothing. DESIGN.md 7.2 proposed a
-    # rule here to catch a domain violation, and measurement on 2026-08-14
-    # showed there is no usable rule to write. Lines carries 29 distinct
-    # FEATURE_CODE values against a 15-value domain and points 35 against 10,
-    # but the excess is 263 and 192 features - 0.18% and 0.36% of each layer -
-    # spread across codes that are overwhelmingly carried by a handful of
-    # records each, several by exactly one: 'EA0610200' and 'EA6100200' are
-    # single mistyped records of 'EA06100200'. That is years of accumulated
-    # slips, not an event. A rule on membership of the domain fails every run
-    # forever; a rule on a value appearing since the last check fires on the
-    # next typo, at a severity that pauses pruning and blocks promotion.
-    # Neither is worth having, so the numbers are recorded for the baseline
-    # period to reason about and nothing alerts on them.
+    # Recorded on every run, but no rule checks it yet. Both layers already
+    # use more FEATURE_CODE values than their domain allows (a few hundred
+    # features, mostly old typos such as 'EA0610200' for 'EA06100200'). A
+    # rule on "values outside the domain" would therefore fail every day, and
+    # a rule on "a new value appeared" would fail on the next typo. Neither
+    # would be useful.
     #
-    # The uncovered risk this leaves is in DESIGN.md 7.6: a bulk edit that
-    # rewrites the works type is invisible to every check here, whether it
-    # moves features onto a new code or between two existing ones. The count,
-    # extent, grid, schema, null rate and total length are all unchanged by
-    # it. value_counts is stored per run, so a comparison could be added later
-    # without re-collecting anything.
+    # This leaves a known gap: a bulk edit that changes the works type of
+    # many features is not detected by any check here, because it does not
+    # change the count, extent, grid, schema, missing values or length.
+    # value_counts is saved every run, so a rule can be added later without
+    # collecting anything new.
     distinct_field = layer_config["distinct_value_field"]
     metrics["distinct_value_field"] = distinct_field
-    # Empty rather than absent when the field has been dropped, so that the
-    # shape of a metrics file does not change with the schema. A field that
-    # does not exist carries no values, which is what this then says.
+    # An empty dict (not missing) when the field has been deleted, so every
+    # metrics file has the same structure.
     metrics["value_counts"] = {}
     if distinct_field in layer_fields:
         metrics["value_counts"] = query_value_counts(
@@ -832,11 +710,9 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
         if value not in domain_codes and value != NULL_VALUE_LABEL
     )
 
-    # Before the grid, because the guard below needs it: a feature with no
-    # geometry is counted by the layer and lands in no cell and on neither
-    # side of the partition. Reported as a finding rather than ruled on -
-    # three records nobody disputes must not block every monthly promotion,
-    # which is the argument at DESIGN.md 7.6.1 applied unchanged. 7.6.2.
+    # Counted before the grid, because the grid sanity check needs it (a
+    # feature with no geometry is in no cell). Reported as a validity
+    # finding, not a rule, so it does not block monthly promotion.
     null_geometry = query_null_geometry_count(layer, retries)
     metrics["features_with_null_geometry"] = null_geometry
     metrics["objectids_with_null_geometry"] = []
@@ -862,9 +738,8 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
     metrics["features_inside_grid"] = inside
     metrics["features_outside_grid"] = outside
 
-    # Which ones. Queried only when there are any, because the answer is
-    # normally none on lines and the two records of DESIGN.md 4 on points, and
-    # a query that returns nothing is not worth issuing 364 days a year.
+    # Get their OBJECTIDs, but only when there are any; normally there are
+    # none, or only a few known records.
     metrics["objectids_outside_grid"] = []
     if outside:
         metrics["objectids_outside_grid"] = checked_objectids(
@@ -881,9 +756,8 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
 
     metrics["query_retries"] = len(retries)
     if retries:
-        # Worth a line in the log as well as a number in the metrics file: a
-        # run that needed retries finished, and is still evidence the service
-        # is degrading before the day it fails outright (DESIGN.md 7.6.4).
+        # Also logged: the run succeeded, but needing retries can be an early
+        # sign the service is becoming unreliable.
         logger.warning(
             "%s: %d quer(ies) had to be asked twice", layer_key, len(retries)
         )
@@ -899,10 +773,10 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
 def config_fingerprint(config):
     """A short hash of the whole configuration.
 
-    Recorded alongside the measurements so that a threshold or grid change is
-    distinguishable from a change in the data (DESIGN.md 7.7). default=str
-    because PyYAML parses the suppression dates into date objects, which json
-    will not serialise on its own.
+    Saved with the measurements, so a later reader can tell a change in
+    settings apart from a change in the data. default=str is needed because
+    PyYAML reads the suppression dates as date objects, which json cannot
+    write on its own.
     """
     canonical = json.dumps(config, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
@@ -916,10 +790,9 @@ def config_fingerprint(config):
 def metrics_key(config, date_stamp):
     """The key one day's metrics live at.
 
-    metrics/<YYYY-MM-DD>.json and nothing else. backup.prune_metrics reads
-    the date straight back out of this name to decide what is past its
-    retention horizon, and skips anything it cannot parse - so a file named
-    any other way is never pruned and never found again.
+    Always metrics/<YYYY-MM-DD>.json. backup.prune_metrics and load_history
+    read the date back out of this name and skip anything else, so a file
+    with a different name would never be read or pruned.
     """
     return f"{config['storage']['paths']['metrics']}{date_stamp}.json"
 
@@ -927,14 +800,12 @@ def metrics_key(config, date_stamp):
 def load_history(store, config, before_stamp):
     """Earlier metrics files, newest first.
 
-    Reads only the trend window - thirty files at the configured setting -
-    rather than the whole retention horizon, which is 400 days. That bounds a
-    check run to a few dozen small reads, and the window is by definition
-    everything the comparisons in DESIGN.md 7.3 can use.
+    Reads only the most recent trend_window_days files (30 in config.yml),
+    not the whole history, which is all the comparisons need.
 
-    Anything earlier than today only. A check re-run on the same day must not
-    compare against its own earlier result, which would report no change and
-    pass whatever the data was doing.
+    Only files from before today. If the check is run twice in one day, the
+    second run must not compare against the first, or it would always report
+    no change.
     """
     metrics_path = config["storage"]["paths"]["metrics"]
     window = config["checks"]["trend_window_days"]
@@ -960,10 +831,10 @@ def load_history(store, config, before_stamp):
 def previous_run(history):
     """The most recent run worth comparing against, or None.
 
-    Skips a run recorded as DATA_FAIL. Comparing today against yesterday's
-    anomaly is how a mass deletion becomes the new normal overnight: the
-    count is stable against the broken baseline, the rule stops firing, and
-    the alert that mattered is the only one anybody ever sees.
+    Skips runs recorded as DATA_FAIL. If a mass deletion happened yesterday
+    and today were compared against yesterday, today would look normal and
+    the alert would stop while the problem is still there. Comparing against
+    the last good run keeps the alert going until the problem is fixed.
     """
     for entry in history:
         if entry.get("status") in COMPARABLE_STATUSES:
@@ -975,9 +846,8 @@ def trend_medians(history, layer_key):
     """Median feature count and total length over the trend window.
 
     The daily comparison alone misses a slow drift that stays under the daily
-    threshold every single day and adds up to something large over a month.
-    Measured against a median rather than a mean so that one bad day in the
-    window does not drag the reference with it.
+    threshold every day but adds up over a month. A median is used rather
+    than an average so that one unusual day does not shift it much.
     """
     counts = []
     lengths = []
@@ -999,12 +869,11 @@ def trend_medians(history, layer_key):
 
 
 def monthly_anchor(store, config):
-    """The metrics of the set promoted to the newest monthly tier, or None.
+    """The metrics from the day of the newest monthly backup copy, or None.
 
-    The monthly prefix is named by month while the metrics file is named by
-    day, so the two are joined through the manifest backup.py copied into the
-    tier when it promoted the set - it carries the date stamp of the rotating
-    set it came from.
+    Monthly folders are named by month and metrics files by day. The
+    manifest inside the monthly folder records the date of the backup it
+    was copied from, which gives the metrics file to read.
 
     Returns the metrics and the key they were read from, so the run can
     record what it compared against.
@@ -1030,8 +899,8 @@ def monthly_anchor(store, config):
 
     key = metrics_key(config, anchor_date)
     if not storage.key_exists(store, key):
-        # The metrics horizon is 400 days and the monthly tier keeps 12
-        # months, so an anchor can legitimately outlive its metrics file.
+        # Can happen if the metrics file has been pruned or was never
+        # written (for example the check failed that day).
         logger.warning("No metrics file for the monthly anchor %s", anchor_date)
         return None, None
     return json.loads(storage.read_bytes(store, key)), key
@@ -1040,21 +909,18 @@ def monthly_anchor(store, config):
 # ---------------------------------------------------------------------------
 # Rules
 #
-# Pure functions from here down: dicts in, Violations out, no queries and no
-# storage. This is what tests/test_checks.py exercises with hand-written
-# fixtures, and DESIGN.md 12 treats those tests as mandatory - during design a
-# geometry query returned 52,986 of 53,986 features, a plausible-looking
-# number that was entirely wrong.
+# From here down: dicts in, Violations out. No queries and no storage, so
+# tests/test_checks.py can test every rule with hand-written data.
 # ---------------------------------------------------------------------------
 
 
 def threshold_exceeded(rule, percent_change, absolute_change):
-    """Apply the percent/absolute combination semantics from config.yml.
+    """Apply a rule's percent and absolute limits from config.yml.
 
-    fail_when 'both' means percent AND absolute must be exceeded; 'any' means
-    either is enough. Only the keys actually present are tested, so a rule
-    configured with a percent and no absolute behaves the same under both.
-    A rule with neither configured can never fire.
+    fail_when 'both' means the percent AND the absolute limit must both be
+    exceeded; 'any' means either one is enough. Only limits that are set are
+    tested, so a rule with only a percent behaves the same either way. A rule
+    with neither never fires.
     """
     tests = []
     if "percent" in rule:
@@ -1069,9 +935,8 @@ def threshold_exceeded(rule, percent_change, absolute_change):
 def check_zero_features(layer_key, current, thresholds):
     """An empty layer is a failure whatever the thresholds say.
 
-    DESIGN.md 7.5 makes this unconditional, and it is the one rule that needs
-    no history: there is no percentage of a previous count that makes zero
-    features acceptable.
+    The one rule that needs no history: zero features is never acceptable,
+    whatever the previous count was.
     """
     if current.get("feature_count", 0) > 0:
         return []
@@ -1087,11 +952,11 @@ def check_zero_features(layer_key, current, thresholds):
 def check_feature_count(layer_key, current, reference, thresholds, comparison):
     """Feature count against one reference value.
 
-    Applied three times per layer - previous day, 30-day median and monthly
-    anchor - with the same thresholds each time, which is what makes the
-    trend comparison catch a drift that stays under the daily threshold every
-    day. The comparison label travels into the alert so the reader knows
-    which of the three fired.
+    Applied up to three times per layer (previous check, 30-day median and
+    monthly copy) with the same thresholds each time. The median and monthly
+    comparisons catch a slow drift that stays under the threshold every
+    single day. The comparison name goes into the alert so the reader knows
+    which one fired.
     """
     previous_count = reference.get("feature_count")
     current_count = current.get("feature_count")
@@ -1120,10 +985,10 @@ def check_feature_count(layer_key, current, reference, thresholds, comparison):
 
 
 def check_total_length(layer_key, current, reference, thresholds, comparison):
-    """Total line length, which catches a geometry change the count misses.
+    """Total line length, which catches shape changes the count misses.
 
-    Lines only. Points carry no Shape__Length, so config.yml gives that layer
-    no total_length threshold at all and this returns nothing.
+    Lines only. Points has no Shape__Length field, so config.yml has no
+    total_length threshold for points and this returns nothing.
     """
     rule = thresholds.get("total_length")
     previous_length = reference.get("total_length")
@@ -1147,10 +1012,9 @@ def check_total_length(layer_key, current, reference, thresholds, comparison):
 def extent_corner_drift(current_extent, previous_extent):
     """The largest displacement of any of the four bounding box corners, in metres.
 
-    Fixed by DESIGN.md 7.2.2 as the definition of extent drift, chosen over
-    area or diagonal change because it detects a translated extent and an
-    expanded one equally, and because "the extent moved 4,200 m" is something
-    a maintainer can reason about immediately.
+    Used instead of area or diagonal change because it detects the extent
+    moving as well as growing, and "the extent moved 4,200 m" is easy to
+    understand.
     """
     corners = [("xmin", "ymin"), ("xmin", "ymax"), ("xmax", "ymin"), ("xmax", "ymax")]
     return max(
@@ -1165,10 +1029,9 @@ def extent_corner_drift(current_extent, previous_extent):
 def check_extent(layer_key, current, reference, thresholds, comparison):
     """Extent drift against the comparison run.
 
-    A weak signal on points until the two records in DESIGN.md 4 are
-    corrected: they hold that layer's extent 4,000 km west on their own, so
-    the only thing this rule can currently detect there is those two records
-    being edited. The grid is doing that layer's spatial detection unaided.
+    Not very useful on a layer that has records far outside BC: those records
+    set the extent, so the rule can only notice them changing. The spatial
+    grid check covers that layer instead.
     """
     rule = thresholds.get("extent")
     current_extent = current.get("extent")
@@ -1189,19 +1052,16 @@ def check_extent(layer_key, current, reference, thresholds, comparison):
 
 
 def check_spatial_bins(layer_key, current, reference, thresholds):
-    """The fixed-grid comparison - the check that catches a localized change
-    the feature count and the extent both miss.
+    """The spatial grid comparison. Catches a change in one area that the
+    feature count and the extent both miss.
 
-    Two rules, and both apply only to cells that held at least min_features
-    in the comparison run. That floor is mandatory rather than a preference
-    (DESIGN.md 7.2.2): at 50 km the lower quartile of populated cells holds
-    seven features and the minimum holds one, so without it every legitimate
-    deletion of a lone feature in a sparse cell raises a FAIL. On roughly 300
-    populated cells that is a daily occurrence, and a check that cries wolf
-    from the first week is filtered into a folder by the second.
+    Two rules, and both only look at cells that had at least min_features in
+    the earlier run. The minimum is needed: many cells hold only a few
+    features, and without it a normal deletion of one feature in a sparse
+    cell would raise a FAIL almost every day. People soon ignore alerts that
+    fire that often.
 
-    A cell missing from either run held nothing, which is why an absent cell
-    reads as zero rather than as missing data.
+    A cell missing from a run had no features, so it counts as zero.
     """
     rules = thresholds.get("spatial_bins")
     current_bins = current.get("spatial_bins")
@@ -1234,8 +1094,8 @@ def check_spatial_bins(layer_key, current, reference, thresholds):
             if previous_count < floor:
                 continue
             current_count = current_bins.get(cell_id, 0)
-            # A cell emptying completely is the rule above; reporting it twice
-            # turns one incident into two alerts.
+            # A cell that emptied completely is reported by the rule above;
+            # skip it here so it is not reported twice.
             if current_count == 0:
                 continue
             percent = abs(100.0 * (current_count - previous_count) / previous_count)
@@ -1268,10 +1128,9 @@ def describe_cells(cell_ids):
 def check_schema(layer_key, current, reference, thresholds):
     """Field names and types, domain coded values and subtypes, exact match.
 
-    The one threshold in config.yml that is not a placeholder. Any schema
-    change should be looked at by a person: a renamed or retyped field breaks
-    the staging script and changes what an FGDB artifact contains, and a new
-    coded value means a new works type that nobody told us about.
+    Any schema change should be looked at by a person. A renamed or retyped
+    field can break the staging script and changes what the backups contain,
+    and a new coded value means a new works type.
     """
     rule = thresholds.get("schema")
     current_fingerprint = current.get("schema_fingerprint")
@@ -1309,16 +1168,12 @@ def check_schema(layer_key, current, reference, thresholds):
 def check_missing_rate(layer_key, current, reference, thresholds):
     """Missing-value rate per field, in percentage points.
 
-    Points rather than a relative change on purpose: a field going from 0.1%
-    missing to 5.1% missing is a failed field calculation worth waking up
-    for, while the same move expressed relatively is a 5,000% increase that
-    tells the reader nothing about how much data is affected.
+    Percentage points rather than a relative change: a field going from 0.1%
+    missing to 5.1% missing is a rise of 5.0 points, which says how much
+    data is affected. As a relative change it would be "5,000%", which does
+    not.
 
-    Called null_rate until 2026-09-08, when the query behind it started
-    counting blank strings as well as nulls (DESIGN.md 7.6.3). The rule was
-    renamed with the metric rather than left: a rule named for nulls that
-    fires on blanks is the same mistake in a second place, and the name is
-    what a reader sees in an alert and in the notifier's dedup value.
+    "Missing" means NULL or an empty string (see query_missing_count).
     """
     rule = thresholds.get("missing_rate")
     current_rates = current.get("missing_rates_percent")
@@ -1342,24 +1197,20 @@ def check_missing_rate(layer_key, current, reference, thresholds):
     return violations
 
 
-# There is deliberately no rule on the works-type field. See the note in
-# collect_layer_metrics: the distinct values and their counts are measured
-# every run, and measurement showed there is no rule worth writing on them
-# yet. DESIGN.md 7.6 carries the risk that leaves uncovered.
+# There is no rule on the works-type field yet. See the note in
+# collect_layer_metrics.
 
 
 def evaluate_layer(layer_key, current, previous, trend, anchor, thresholds):
     """Every rule for one layer, against every comparison available.
 
-    Rules needing no history run first and always. The rest run only against
-    whichever of the three comparisons could be loaded, so a first run
-    produces no comparison violations at all rather than inventing a
-    reference to measure against.
+    The rule that needs no history runs first, always. The others run only
+    against whichever comparisons exist, so the very first run reports no
+    comparison violations.
     """
     violations = check_zero_features(layer_key, current, thresholds)
     if violations:
-        # Nothing else is meaningful about an empty layer, and every rate
-        # below would be measured against zero.
+        # Nothing else means anything for an empty layer.
         return violations
 
     if previous:
@@ -1393,49 +1244,39 @@ def evaluate_layer(layer_key, current, previous, trend, anchor, thresholds):
 # ---------------------------------------------------------------------------
 # Validity findings
 #
-# NOT RULES, AND DELIBERATELY NOT VIOLATIONS.
+# These are NOT rules and are NOT Violations.
 #
-# Every rule above asks "has this moved?". A finding asks "is this valid?" -
-# a question with an answer on the first run, before there is anything to
-# compare against, and with the same answer on the four hundredth. DESIGN.md
-# 7.6.1 records how that gap was found: the two point records sitting 4,000
-# km outside BC (DESIGN.md 4) are measured on every single run and were
-# reported by nothing, because they predate every measurement and so drift
-# is zero.
+# Every rule above asks "has this changed since before?". A finding asks "can
+# this record be right at all?". A feature 4,000 km outside BC is wrong on
+# the first run and on every run after it, but because it never changes, no
+# comparison rule will ever report it.
 #
-# A finding is a plain string and never a Violation, and that is the whole
-# design rather than a shortcut. Violations carry a severity, severities
-# reach status_from, and any permanently non-PASS status permanently blocks
-# monthly promotion (backup.promote_monthly). Two known records nobody
-# disputes would then cost every monthly restore point for as long as they
-# went uncorrected, which is a worse outcome than the silence being fixed
-# here. So a finding travels in the run's details with its own routing row in
-# config.yml, exactly as no_monthly_candidate does, and reaches the people
-# who would act on it without touching the status.
+# A finding is a plain string, never a Violation, on purpose. A Violation has
+# a severity, severities decide the run status, and a DATA_FAIL status blocks
+# monthly promotion. A few known bad records that are waiting to be corrected
+# would then block every monthly backup copy until someone fixed them.
 #
-# If a severity is ever added to one of these, monthly promotion stops. There
-# is a test for that in tests/test_checks.py, and it is the most important one
-# in the set.
+# So findings are added to the run's details, and have their own rows in the
+# config.yml routing table (features_outside_bc, null_geometry), so they
+# still reach the people who can correct them without changing the status.
+#
+# If a severity is ever added to a finding, monthly promotion could stop.
+# tests/test_checks.py has a test for this.
 # ---------------------------------------------------------------------------
 
 
 def outside_bc_finding(layer_key, current):
     """The features that cannot be in British Columbia, as one line, or None.
 
-    The bound is the grid envelope in checks.spatial_grid and is deliberately
-    not a second envelope of its own. The count being reported here is the
-    disjoint half of the grid partition, so it arrives already carrying its
-    own arithmetic proof - inside plus outside equals the live feature count,
-    asserted on every pass - where a separate validity envelope would be a
-    fresh unguarded number of exactly the shape this project has been bitten
-    by three times. The grid envelope is also the one value in config.yml
-    that already carries a written warning against tuning it, which is the
-    right property for a validity bound to have. Reasoning at DESIGN.md 7.6.1.
+    "Outside BC" means outside the spatial grid rectangle in
+    checks.spatial_grid. The same rectangle is used, rather than a separate
+    one, because its "outside" count is already verified by the grid sanity
+    check on every run.
 
-    It is generous by 25 to 75 km on every side of the province, so a feature
-    outside it is not near a border and is not arguable.
+    The rectangle extends 25 to 75 km beyond the province on every side, so a
+    feature outside it is clearly wrong, not just near a border.
 
-    Both layers. Nothing had ever looked at lines, which is its own reason to.
+    Applies to both layers.
     """
     outside = current.get("features_outside_grid")
     if not outside:
@@ -1450,14 +1291,12 @@ def outside_bc_finding(layer_key, current):
     else:
         which = f"OBJECTID {named}"
 
-    # Written as the sentence a reader would say out loud, because this line
-    # is read by the data owner in an email and not only by us in a log.
+    # Plain wording, because the data owner reads this line in an email.
     subject = "feature is" if outside == 1 else "features are"
 
-    # The layer and the count lead the line, and jenkins/notify.py reads both
-    # back out of it to decide whether this is the same situation it has
-    # already mailed about. That parse is a contract between the two files and
-    # tests/test_notify.py builds this line from here to prove it holds.
+    # The line must start with "<layer>: <count>". jenkins/notify.py reads
+    # both back out to decide whether it has already emailed about this. If
+    # you change the wording, run tests/test_notify.py, which checks this.
     return (
         f"{layer_key}: {outside:,} {subject} outside British Columbia ({which})."
     )
@@ -1466,23 +1305,13 @@ def outside_bc_finding(layer_key, current):
 def null_geometry_finding(layer_key, current):
     """The features that have no geometry, as one line, or None.
 
-    The second validity finding, written 2026-09-08 for the same reason as
-    the first: DESIGN.md 4.2 found three lines features with no geometry at
-    all, two of them created the week they were found, and not one rule in
-    the set could see them. The count moves by two, far under any threshold;
-    extent and the grid are unchanged by definition, because a feature with
-    no geometry is in no envelope and no cell; total length moves by nothing;
-    the schema is unchanged; and missing_rate watches attributes rather than
-    the shape. Every rule asks whether the data moved. None asks whether it
-    can be right.
+    A feature with no geometry exists in the table but draws nowhere on a
+    map. None of the rules can see it: it is in no cell and outside no
+    rectangle, and a few of them barely move the feature count. So it is
+    reported as a validity finding (see the section comment above).
 
-    A finding and never a rule, for the reason in the section comment above:
-    three records nobody disputes would otherwise hold the status permanently
-    off PASS and block every monthly promotion for as long as they went
-    uncorrected. They belong to Water Authorizations to correct.
-
-    Same shape as the line above - layer and count first, identifiers in
-    brackets - because jenkins/notify.py parses both the same way.
+    Same format as outside_bc_finding - layer and count first, OBJECTIDs in
+    brackets - because jenkins/notify.py reads both the same way.
     """
     count = current.get("features_with_null_geometry")
     if not count:
@@ -1509,8 +1338,9 @@ def null_geometry_finding(layer_key, current):
 def suppression_date(entry, key):
     """One end of a suppression window, as a date.
 
-    PyYAML parses an unquoted 2026-09-14 into a date and a quoted one into a
-    string, and a config edited by hand will contain both over time.
+    PyYAML reads an unquoted 2026-09-14 as a date and a quoted one as a
+    string. Both are accepted, because people editing config.yml by hand
+    will write both.
     """
     value = entry.get(key)
     if value is None:
@@ -1533,11 +1363,10 @@ def suppression_date(entry, key):
 def apply_suppressions(violations, config, date_stamp):
     """Set aside violations the data owner has approved in advance.
 
-    A suppression covers one rule on one layer between two dates, both
-    required. Every suppressed violation is returned separately and logged
-    rather than dropped, because a suppression that quietly hides a real
-    failure is worse than no check - the reader of a status object has to be
-    able to see what was not counted.
+    A suppression covers one rule on one layer between two dates, and both
+    dates are required. Suppressed violations are logged and returned
+    separately rather than dropped, so the run's details still show what was
+    not counted.
     """
     today = datetime.date.fromisoformat(date_stamp)
     windows = []
@@ -1577,10 +1406,9 @@ def apply_suppressions(violations, config, date_stamp):
 def status_from(violations, has_comparison):
     """The single status the whole run reports.
 
-    BASELINE is the first-run case and sits below the two failure levels on
-    purpose: a run with nothing to compare against can still find a layer
-    empty, and reporting that as "first run, nothing to see" would be the
-    worst possible answer.
+    BASELINE (a first run, with nothing to compare against) is checked after
+    the failure levels, so an empty layer on a first run is still reported
+    as DATA_FAIL.
     """
     if any(violation.severity == "FAIL" for violation in violations):
         return "DATA_FAIL"
@@ -1591,20 +1419,17 @@ def status_from(violations, has_comparison):
     return "PASS"
 
 
-# What separates a run's verdict from a validity finding in the summary
-# line. Short and plain on purpose: "Separately, and needing no comparison to
-# be true" was accurate and nobody could read it.
+# Separates the run's result from any validity findings in the summary line.
+# jenkins/notify.py has the same constant and splits the summary on it, so
+# change both together.
 FINDING_LEAD_IN = " Also flagged: "
 
 
 def summarise(status, date_stamp, metrics, violations, findings=()):
     """One line for a non-technical reader, which becomes the email body.
 
-    A validity finding is appended whatever the status is, PASS and BASELINE
-    included, and does not change it. It is the one thing reported here that
-    needs no earlier run to be true, so leaving it out of a summary that says
-    "no verdict is possible until the next run" would restate the silence
-    DESIGN.md 7.6.1 was written about.
+    Validity findings are added at the end whatever the status is,
+    including PASS and BASELINE, and do not change the status.
     """
     counts = " and ".join(
         f"{layer_metrics.get('feature_count', 0):,} {layer_key}"
@@ -1619,11 +1444,9 @@ def summarise(status, date_stamp, metrics, violations, findings=()):
             f"is possible until the next run."
         )
     elif status == "PASS":
-        # "found no unexpected change" rather than "passed", because passed is
-        # what a PASS is not. The status answers "has this moved?" and nothing
-        # else, so a summary claiming the check passed sits badly next to a
-        # validity finding appended below - and worse, it overclaims even when
-        # there is no finding. DESIGN.md 7.6.1.
+        # "found no unexpected change" rather than "passed": PASS only means
+        # nothing changed unexpectedly. It does not mean every record is
+        # valid, and a validity finding may be added after this sentence.
         text = (
             f"The integrity check found no unexpected change for {date_stamp}. "
             f"The layers hold {counts}, in line with recent runs."
@@ -1639,16 +1462,9 @@ def summarise(status, date_stamp, metrics, violations, findings=()):
             text = f"{headline}{tail}"
 
     if findings:
-        # Worded to sit correctly after either sentence above. BASELINE says
-        # no verdict is possible until there is something to compare against,
-        # and PASS says nothing changed; a validity finding is the exception
-        # to both, and has to read as one rather than as a contradiction.
-        #
-        # FINDING_LEAD_IN is also where jenkins/notify.py cuts the summary,
-        # because an email gives the finding a section of its own and would
-        # otherwise print it twice. Reword it in both files or in neither -
-        # tests/test_notify.py builds a real summary from here and asserts
-        # that the split still works.
+        # jenkins/notify.py cuts the summary at FINDING_LEAD_IN, because the
+        # email shows the findings in a section of their own.
+        # tests/test_notify.py checks that the split still works.
         text += FINDING_LEAD_IN + " ".join(findings)
     return text
 
@@ -1661,11 +1477,10 @@ def summarise(status, date_stamp, metrics, violations, findings=()):
 def write_metrics(store, config, date_stamp, payload):
     """Write one day's metrics file.
 
-    The name is the contract backup.prune_metrics reads, so it is built by
-    metrics_key and never assembled here.
+    The key comes from metrics_key (see the note there).
 
-    Sorted and indented so that a person can read the file and a diff between
-    two days is legible.
+    Sorted and indented so a person can read the file and compare two days
+    easily.
     """
     key = metrics_key(config, date_stamp)
     storage.write_bytes(
@@ -1677,15 +1492,15 @@ def write_metrics(store, config, date_stamp, payload):
 def run_checks(config):
     """Run one set of integrity checks and return a CheckResult.
 
-    Importable and callable from outside this repository: Phase 2 calls it
-    from the staging script on the NRIDS server, immediately before the
-    staging geodatabase is deleted, so that raising there leaves the previous
-    staging data intact. Nothing here assumes GitHub Actions.
+    Can be imported and called from outside this repository, and does not
+    assume GitHub Actions. It does not write a status object; the caller
+    decides what to do with the result.
 
-    The caller decides what to do with the result. Phase 1 alerts. Phase 2
-    alerts, and aborts on DATA_FAIL only - a transient API error must not
-    halt the nightly pipeline for a reason unrelated to data quality. Fail
-    closed on data, fail open on system.
+    Today run_checks.py calls it and the result becomes an alert. If the
+    nightly staging script is later changed to call it before its push
+    (Phase 2), that script should stop the push on DATA_FAIL only. A
+    SYSTEM_FAIL is a technical problem, not a problem with the data, and
+    should not hold up the push.
     """
     started = utc_now()
     code_version = resolve_code_version()
@@ -1707,10 +1522,9 @@ def run_checks(config):
             [], [reason], {}, date_stamp, code_version,
         )
 
-    # Every measurement first. The grid guards raise rather than returning, so
-    # a run whose numbers cannot be trusted stops here without writing
-    # anything - DESIGN.md 7.2.2 requires the sum guard to run before
-    # anything is recorded.
+    # All measurements first. The grid sanity checks raise an error if the
+    # numbers cannot be trusted, so such a run stops here without writing
+    # anything.
     try:
         measurements = {
             layer_key: collect_layer_metrics(gis, layer_key, layer_config, config)
@@ -1754,8 +1568,8 @@ def run_checks(config):
         ).days
         details.append(f"compared against {previous_stamp}")
         if gap_days > 1:
-            # DESIGN.md 7.5: compare against the most recent available and say
-            # so, rather than skipping the comparison.
+            # Still compare against the most recent good run, and say how old
+            # it is.
             details.append(
                 f"a gap of {gap_days} days since the last comparable check - "
                 f"a change of this size may have accumulated over several days"
@@ -1794,10 +1608,8 @@ def run_checks(config):
             [], [reason], {}, date_stamp, code_version,
         )
 
-    # Deliberately outside the violation list and outside status_from. A
-    # finding says the data is invalid, not that it changed, and it must not
-    # gate monthly promotion - see the section comment above
-    # outside_bc_finding.
+    # Kept out of the violation list and out of status_from, so findings do
+    # not block monthly promotion. See the "Validity findings" section above.
     findings = []
     for layer_key, current in measurements.items():
         for finding in (outside_bc_finding(layer_key, current),
@@ -1844,13 +1656,13 @@ def run_checks(config):
         if status != "DATA_FAIL":
             return CheckResult(
                 "SYSTEM_FAIL",
-                f"The daily integrity check ran and found nothing wrong, but "
-                f"could not save its measurements to storage, so tomorrow's "
-                f"check has nothing to compare against.",
+                f"The daily integrity check ran, but could not save its "
+                f"measurements to storage, so tomorrow's check has nothing "
+                f"to compare against.",
                 [], details, metrics, date_stamp, code_version,
             )
-        # A storage fault must not bury a data emergency. The verdict stands
-        # and is reported; the failed write is in the details.
+        # A storage problem must not hide a data problem. The DATA_FAIL is
+        # still reported, and the failed write is listed in the details.
         logger.error("Reporting DATA_FAIL despite the storage failure above")
 
     logger.info("%s for %s, %d rule(s) broken", status, date_stamp, len(violations))

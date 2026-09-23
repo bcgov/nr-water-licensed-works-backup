@@ -2,36 +2,31 @@
 
     python -m pytest tests -q
 
-Every test here is a hand-written sequence of status objects, polled hourly
-the way Jenkins polls, with an assertion on the NUMBER OF EMAILS. That is the
-point of the file. The client's question about hourly polling was whether it
-would mean hourly email, and DESIGN.md 8.5 answers it in prose; this is the
-same answer as arithmetic, and DESIGN.md 14 makes it an acceptance criterion:
-a failure persisting three days produces one email, not three.
+Most tests here are a hand-written sequence of status objects, polled hourly
+the way Jenkins does, with a check on the NUMBER OF EMAILS sent. The job runs
+every hour, but it must not send an email every hour: a failure lasting three
+days must produce one email, not three (or seventy-two).
 
-The five ways of getting that wrong all have tests of their own, because each
-of them sends the client one email an hour until somebody intervenes:
+These situations are each tested separately, because getting any of them
+wrong would send an email every hour until someone stepped in:
 
-  - a SYSTEM_FAIL escalation re-evaluated as "is it more than three days"
-  - the paused-pruning alert, the same shape
+  - a SYSTEM_FAIL lasting several days (the escalation email)
+  - pruning paused for several days
   - no_monthly_candidate, which is read from a PASS run's details
-  - features_outside_bc, which is true on every run until somebody edits the
-    data, and is the one condition here that is not about a change at all.
-    It rides in the check run's own email rather than one of its own, so its
-    dedup value is folded into that run's - which is where two of the traps
-    in this file live
-  - the weekly summary, which must fire once on a Monday and not 24 times
+  - validity findings (features outside BC, features with no geometry),
+    which are true on every run until someone corrects the data. They go in
+    the check run's own email, so they are part of that run's dedup value
+  - the weekly summary, which must be sent once on a Monday, not 24 times
 
-Staleness has the other flavour of the same bug. Measured as hours since the
-last run it false-alarms every weekend, because the Friday-to-Monday backup
-gap is 72 hours by design, so it is tested across exactly that gap.
+"Did not run" alerts are tested across a Friday-to-Monday gap: the backup
+gap is 72 hours on purpose, and must not raise a false alarm.
 
-The real config.yml is loaded rather than a fixture, so the routing table,
-the schedule and the grace periods under test are the ones that will run.
+The real config.yml is loaded, not a copy, so the routing table, schedule and
+grace periods being tested are the ones that actually run.
 
-Nothing here touches the network or the relay. The bucket is a hand-written
-stand-in whose write methods refuse to be called, which is also how the
-read-only rule (DESIGN.md 9.1) is asserted rather than merely intended.
+Nothing here touches the network or the mail relay. The bucket is a
+hand-written stand-in whose write methods raise an error if called, which
+also checks that the job only reads.
 """
 
 import ast
@@ -252,12 +247,12 @@ def passing_week():
 
 
 # ---------------------------------------------------------------------------
-# The acceptance criterion: a persisting failure is one email, not one a day
+# The main requirement: a failure that lasts is one email, not one a day
 # ---------------------------------------------------------------------------
 
 
 def test_a_failure_persisting_three_days_produces_one_email(sent):
-    """DESIGN.md 14, and the whole reason the notifier keeps state.
+    """The main reason the notification job keeps a record of what it sent.
 
     Three daily check runs report DATA_FAIL. The job polls 74 times across
     them. One email.
@@ -275,9 +270,8 @@ def test_a_failure_persisting_three_days_produces_one_email(sent):
 
 
 def test_the_resolution_produces_one_more_and_reaches_the_same_people(sent):
-    """The other half of DESIGN.md 8.5's five-day table: one alert, one
-    resolution. It goes to whoever got the alert, because an alarm nobody
-    hears the end of is how a shared inbox gets rule-filtered into a folder."""
+    """One alert, then one "Resolved" email, sent to the same people who got
+    the alert, so nobody is left thinking the problem is still open."""
     entries = [
         run("checks", at(19, 2, 6), "DATA_FAIL", "Points feature count fell 14%."),
         run("checks", at(20, 2, 6), "DATA_FAIL"),
@@ -298,9 +292,8 @@ def test_the_resolution_produces_one_more_and_reaches_the_same_people(sent):
 
 
 def test_dedup_is_keyed_on_the_status_and_not_on_the_run_id(sent):
-    """Every poll sees a new run_id once a day. A key or a value built from
-    one turns a five-day incident into five emails, which is the mistake
-    DESIGN.md 8.5 names explicitly."""
+    """Every day brings a new run_id. Using it in the dedup key or value
+    would turn a five-day problem into five emails."""
     entries = [run("checks", at(day, 2, 6), "WARN") for day in range(19, 24)]
     entries += [run("backup", at(day, 4, 40), "PASS") for day in (20, 22)]
 
@@ -440,8 +433,8 @@ def test_a_backup_that_never_reached_the_prune_step_does_not_restart_the_clock(s
 # no_monthly_candidate, the one condition read from details rather than status
 # ---------------------------------------------------------------------------
 
-# The line backup.promote_monthly wrote on the first production backup,
-# 2026-08-18, verbatim.
+# Example lines in the form backup.promote_monthly writes. The test near the
+# end of this file builds the real line from backup.py.
 NO_CANDIDATE = (
     "2026-08 is 18 days in with nothing promoted to the monthly tier - "
     "no rotating set has a paired PASS from the check job"
@@ -450,9 +443,8 @@ NO_CANDIDATE_BENIGN = "no rotating set of 2026-08 has a passing check yet, month
 
 
 def test_the_monthly_candidate_warning_is_reachable_at_all(sent):
-    """It is carried in the details of a run whose status is PASS, and PASS
-    routes to nobody. Configured, logged, written into the status object and
-    unreachable - which is what happened on 2026-08-18 (DESIGN.md 8.4)."""
+    """It is in the details of a run whose status is PASS, and PASS goes to
+    nobody, so without special handling this warning would reach no one."""
     entries = [run("checks", at(day, 2, 6), "PASS") for day in (18, 19, 20)]
     entries.append(
         run("backup", at(20, 4, 40), "PASS",
@@ -512,19 +504,17 @@ def test_the_ordinary_not_promoted_yet_line_is_not_an_alert(sent):
 # ---------------------------------------------------------------------------
 # features_outside_bc, carried in the check run's own email
 #
-# DESIGN.md 7.6.1 and 7.6.1.1. checks.py keeps this out of its status on
-# purpose, because a status that can never be PASS permanently blocks monthly
-# promotion. That also makes it invisible to the routing table, so the
-# features_outside_bc row widens who the run's own message goes to.
+# checks.py keeps findings out of the run status so they cannot block monthly
+# promotion. So the status alone does not say who should hear about them;
+# the features_outside_bc routing row adds recipients to the run's own email.
 #
-# One email per run, not one per kind of problem. The dedup value therefore
-# carries both - the status AND what the finding currently is - so mail goes
-# out when either moves, and when neither does, nothing goes out at all.
+# One email per run. The dedup value holds both the status AND the current
+# findings, so an email is sent when either changes, and not otherwise.
 # ---------------------------------------------------------------------------
 
-# The lines checks.outside_bc_finding writes for the two records of DESIGN.md
-# 4, and for a third appearing. The contract test at the foot of this file
-# builds them from checks.py rather than trusting these copies.
+# The lines checks.outside_bc_finding writes for the two known records, and
+# for a third one appearing. The test near the end of this file builds the
+# real line from checks.py, so these copies cannot drift.
 OUTSIDE_BC = (
     "points: 2 features are outside British Columbia "
     "(OBJECTID 150984, 150985)."
@@ -588,9 +578,9 @@ def test_a_finding_reaches_somebody_on_a_run_that_passed(sent):
     poll_hourly(entries, at(18, 3), at(21, 3))
 
     alert = only(sent, FINDINGS_SUBJECT)
-    # And emphatically not "PASS: daily integrity check, with data quality
-    # findings", which is what it said until 2026-08-19. PASS means nothing
-    # moved since yesterday, not that the data is good.
+    # Not "PASS: daily integrity check, with data quality findings", which
+    # reads as a contradiction. PASS means nothing changed unexpectedly, not
+    # that every record is valid.
     assert "PASS" not in alert["subject"]
     assert ADDRESSES["data_owner"] in alert["to"]
 
@@ -762,9 +752,9 @@ def test_an_incident_clearing_while_a_finding_is_open_sends_one_resolution(sent)
 
 
 def test_the_dedup_value_is_the_bare_status_when_there_is_no_finding():
-    """Every state entry already in the bucket and every count test written
-    for Step 6 depends on this. A composite value on a clean run would make the
-    first poll after the deploy see a change and mail about it."""
+    """Without findings or failed rules the value is just the status, so
+    records already saved in the bucket still match and do not trigger a new
+    email."""
     assert notify.status_value("PASS", []) == "PASS"
     assert notify.status_value("DATA_FAIL", ()) == "DATA_FAIL"
     assert notify.status_value("PASS", [OUTSIDE_BC]) == "PASS + points 2 outside_bc"
@@ -778,15 +768,15 @@ def test_the_dedup_value_is_the_bare_status_when_there_is_no_finding():
 # ---------------------------------------------------------------------------
 # Staleness, measured from the expected slot
 #
-# DESIGN.md 8.2. Backup slots are local Mon/Wed/Fri at 21:00, which is 04:00
-# the next day in UTC; the check slot is 02:00 UTC daily.
+# Backups are scheduled for 21:00 local Mon/Wed/Fri, which is 04:00 the next
+# day in UTC; the check is scheduled for 02:00 UTC daily.
 # ---------------------------------------------------------------------------
 
 
 def test_the_friday_to_monday_backup_gap_does_not_false_alarm(sent):
-    """72 hours with no backup, by design. Measured as hours-since this fires
-    every single weekend, and a weekly false alarm is how an alert channel
-    stops being read.
+    """72 hours with no backup is normal over a weekend. Measured as "hours
+    since the last run" this would raise a false alarm every weekend, and
+    people stop reading alerts that are often wrong.
 
     The Friday backup is at 21:00 local on 2026-08-21, which is 04:40 UTC on
     the Saturday. The next slot is 21:00 local on Monday 2026-08-24, which is
@@ -827,17 +817,12 @@ def test_the_backup_grace_period_is_respected(sent):
 
 
 def test_a_missed_check_slot_alerts_after_the_grace_period(sent):
-    """The check grace is four hours, which is only enforceable because this
-    job polls hourly. A job that looked once a day could not detect it at all
-    (DESIGN.md 8.5).
+    """The check grace period is four hours (schedule.checks_grace_hours).
 
-    The boundary is pinned from both sides on purpose. It was two hours until
-    2026-08-28, when a run that started 165 minutes late tripped this and
-    then passed; the test that stood here polled from 04:00 and would have
-    kept passing at any grace up to eight hours, so it asserted the alert but
-    not the threshold. This one stays quiet up to 05:30 and fires at 06:00 and
-    no later, so the setting cannot move in either direction without failing
-    here. The boundary is inclusive - last_due_slot asks now >= slot + grace.
+    Tested from both sides: quiet up to 05:30, and exactly one alert at
+    06:00. So if the setting is changed in either direction, this test fails
+    and has to be updated on purpose. The boundary is inclusive:
+    last_due_slot checks now >= slot + grace.
     """
     entries = [run("checks", at(day, 2, 6), "PASS") for day in (22, 23)]
     entries += [run("backup", at(day, 4, 40), "PASS") for day in (22, 25)]
@@ -853,11 +838,11 @@ def test_a_missed_check_slot_alerts_after_the_grace_period(sent):
 
 
 def test_a_check_run_late_but_inside_the_grace_is_not_stale(sent):
-    """The case that produced the change. A run for the 02:00 slot that does
-    not write its status object until 04:47 is late, not stopped, and the
-    hourly polls across that window must stay quiet."""
+    """GitHub often starts scheduled runs late. A run for the 02:00 slot that
+    does not write its status object until 04:47 is late, not stopped, and
+    the hourly polls across that time must stay quiet."""
     entries = [run("checks", at(23, 2, 6), "PASS"), run("backup", at(22, 4, 40), "PASS")]
-    # The 2026-08-24 slot, covered at 04:47 - past the old two-hour grace.
+    # The 2026-08-24 slot, covered at 04:47.
     entries.append(run("checks", at(24, 4, 47), "PASS"))
 
     poll_hourly(entries, at(24, 3), at(24, 12))
@@ -912,9 +897,8 @@ def test_the_summary_does_not_fire_before_the_configured_hour(sent):
 
 
 def test_the_summary_reports_what_ran_and_what_is_overdue(sent):
-    """It is reassurance rather than detection (DESIGN.md 8.2), so it reports
-    rather than judges - but a pipeline that has stopped should not be
-    reported as healthy."""
+    """The summary reports rather than judges, but a pipeline that has
+    stopped must not be shown as healthy."""
     entries = [run("checks", at(18, 2, 6), "PASS"), run("backup", at(18, 4, 40), "PASS")]
     state = {
         "weekly_summary": {"value": "2026-08-17", "roles": [], "sent_utc": stamp(at(17, 15))}
@@ -933,16 +917,13 @@ def test_the_summary_reports_what_ran_and_what_is_overdue(sent):
 
 
 def test_the_routing_table_drives_recipients_for_all_five_statuses(sent):
-    """DESIGN.md 8.4 is the complete routing specification and config.yml is
-    where it lives. Nothing in notify.py hardcodes a role for a status."""
+    """The routing table in config.yml decides every recipient. Nothing in
+    notify.py hard-codes a role for a status."""
     expected = {
         "PASS": [],
         "BASELINE": [ADDRESSES["developer"]],
-        # WARN joined DATA_FAIL on 2026-09-07. The five WARN rules are all
-        # statements about the data owner's data, and she was already
-        # receiving most of them as a side effect of a validity finding
-        # widening whatever run carried it - which would have stopped
-        # silently the day those records were corrected.
+        # WARN goes to the data owner as well, because every WARN rule is
+        # about her data.
         "WARN": sorted(ADDRESSES.values()),
         "DATA_FAIL": sorted(ADDRESSES.values()),
         "SYSTEM_FAIL": [ADDRESSES["developer"]],
@@ -1074,8 +1055,8 @@ def test_every_message_opens_by_saying_it_was_sent_automatically(sent):
 
 
 def test_no_message_says_the_gis_server(sent):
-    """Which server the job runs on is ours and not the reader's. It said so
-    in the footer of every message until 2026-08-25."""
+    """Which server the job runs on means nothing to the reader, so no
+    message mentions it."""
     poll_hourly(busy_week(), at(18, 3), at(21, 3))
 
     for message in every_message(sent):
@@ -1456,13 +1437,11 @@ def test_the_marker_does_not_match_the_ordinary_not_promoted_yet_line():
 
 
 def test_the_outside_bc_marker_matches_what_checks_py_writes():
-    """The other half of the contract asserted in tests/test_checks.py, built
-    from the real function rather than from a copy of its wording.
+    """Builds the line with the real checks.outside_bc_finding, not a copy.
 
-    checks.py deliberately keeps this out of its status, so the marker is the
-    only thing that carries it to anybody. A rewording there with no rewording
-    here would silence it again, which is the failure DESIGN.md 7.6.1 exists
-    to have fixed."""
+    The finding is not in the run status, so this marker text is the only way
+    notify.py finds it. If the wording in checks.py changed without the
+    marker here, the finding would stop reaching anyone."""
     finding = checks.outside_bc_finding(
         "points",
         {"features_outside_grid": 2, "objectids_outside_grid": [150984, 150985]},
@@ -1535,10 +1514,9 @@ def notify_source():
 
 
 def test_notify_shares_no_imports_with_the_repository():
-    """DESIGN.md 12. jenkins/ is isolated so the GIS server needs nothing
-    installed beyond jenkins/requirements.txt, which is the whole argument for
-    the hybrid design. This is the opposite of the Step 4 decision that gave
-    backup.py and checks.py a shared status.py, and deliberately so."""
+    """notify.py imports nothing from the rest of the repository, so the
+    Jenkins server needs nothing beyond jenkins/requirements.txt (no arcgis,
+    arcpy or GDAL)."""
     imported = set()
     for node in ast.walk(ast.parse(notify_source())):
         if isinstance(node, ast.Import):
@@ -1635,9 +1613,8 @@ def test_the_jenkins_requirements_hold_only_what_that_server_needs():
 
 
 def test_notify_never_deletes_or_copies_in_the_bucket():
-    """Not a permission boundary - the bucket issues one full-access key pair
-    (DESIGN.md 6.6), so this job could destroy every backup it is pointed at.
-    Held here instead."""
+    """The storage key has full access, so no permission stops this job from
+    deleting backups. This test makes sure the code never tries."""
     called = {
         node.func.attr
         for node in ast.walk(ast.parse(notify_source()))
@@ -1689,13 +1666,11 @@ def test_the_only_write_is_the_state_object():
 
 
 def test_two_different_data_fails_are_two_emails(sent):
-    """The drill case, 2026-09-02. A map cell emptied on one run and the
-    feature count collapsed on the next. Both are DATA_FAIL, so until the rule
-    names went into the value the second sent nothing and the reader was left
-    believing nothing had changed since the first.
+    """A map cell emptied on one run and the feature count dropped on the
+    next. Both are DATA_FAIL; the rule names in the dedup value are what make
+    the second one send an email.
 
-    DESIGN.md 8.5 still holds either side of this: the same failure repeating
-    is one email, which the test below asserts.
+    The same failure repeating is still one email (see the test below).
     """
     entries = [
         run("checks", at(24, 2, 6), "DATA_FAIL", rules=["bin_disappeared"]),
@@ -1740,13 +1715,10 @@ def test_a_status_object_written_before_rules_existed_still_compares(sent):
 
 
 # ---------------------------------------------------------------------------
-# The second validity finding: features with no geometry (DESIGN.md 7.6.2)
+# The second validity finding: features with no geometry
 #
-# Same mechanism as the out-of-BC finding and the same reason for it - a
-# record that cannot be right, kept out of the run status so that it cannot
-# block monthly promotion, and put in front of somebody by a routing row of
-# its own. What is asserted here is that the second condition is genuinely
-# routed and deduplicated separately from the first, rather than riding on it.
+# Works the same way as the outside-BC finding. These tests check that it is
+# routed and deduplicated separately from the first.
 # ---------------------------------------------------------------------------
 
 NULL_GEOMETRY = "lines: 1 feature has no geometry (OBJECTID 420170)."
@@ -1795,8 +1767,7 @@ def test_a_null_geometry_appearing_on_a_passing_day_still_sends(sent):
 
 
 def test_the_same_null_geometry_repeating_is_one_email(sent):
-    """Three records nobody has corrected are one situation, not a daily one.
-    DESIGN.md 8.5."""
+    """The same uncorrected records are one situation, not a daily email."""
     entries = [
         run("checks", at(day, 2, 6), "PASS", details=[NULL_GEOMETRY])
         for day in (18, 19, 20)
@@ -1808,8 +1779,8 @@ def test_the_same_null_geometry_repeating_is_one_email(sent):
 
 
 def test_a_second_null_geometry_record_is_a_second_email(sent):
-    """Two of the three found on 2026-09-01 were created that week, so this
-    condition grows. A count that moves has to be news."""
+    """New records with no geometry do get created, so a rising count must
+    send a new email."""
     two = "lines: 2 features have no geometry (OBJECTID 420170, 422788)."
     entries = [
         run("checks", at(18, 2, 6), "PASS", details=[NULL_GEOMETRY]),

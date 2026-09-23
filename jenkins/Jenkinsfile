@@ -1,181 +1,110 @@
 // Water Licensed Works - hourly notification job.
 //
 // Reads the status objects that the GitHub Actions backup and check jobs write
-// to object storage, and sends alert mail through an internal SMTP relay. It
-// runs here rather than in Actions for one reason: a GitHub-hosted runner
-// cannot reach that relay, and this host can. Everything else about the
-// pipeline stays in Actions.
+// to object storage, and sends alert emails through the internal mail relay.
+// It runs on Jenkins only because GitHub-hosted runners cannot reach that
+// relay and this server can. Everything else runs in GitHub Actions.
 //
 // What it touches:
 //
 //   reads   the status/ prefix in object storage
-//   writes  one object, its own deduplication state, under notify/
-//   sends   mail through the relay
+//   writes  one object: its own record of what it has sent, under notify/
+//   sends   email through the relay
 //
-// It deletes and copies nothing, holds no ArcGIS Online credentials, touches
-// no feature layer, and has no restore path of any kind. The storage
-// credential it holds is not scoped to those prefixes - it cannot be - so that
-// narrow behaviour is a convention held in notify.py and asserted by
-// tests/test_notify.py rather than a permission boundary.
+// It deletes and copies nothing, has no ArcGIS Online credentials, touches no
+// feature layer, and cannot restore anything. Its storage key is not limited
+// to those prefixes (the bucket only offers one full-access key), so this is
+// enforced by the code in notify.py and checked by tests/test_notify.py.
+//
+// How the code gets here: the job is set up in Jenkins as "Pipeline script
+// from SCM" with "Lightweight checkout" ticked, so the Jenkins controller reads
+// this file straight from GitHub. The agents themselves cannot reach GitHub,
+// so by default they download notify.py and config.yml from object storage
+// instead (see the 'Fetch the code' stage). If the job is instead set up as an
+// inline pipeline script, keep this file as the master copy: edit it here,
+// then paste it into Jenkins.
 
 pipeline {
-    // Pinned to algorab or schedar since 2026-09-10. It was `agent any` until
-    // then, on the reasoning that a poll needs no particular capability - no
-    // arcpy, no geodatabase, no large workspace - only network reach and the
-    // interpreter named below. In practice every build landed on zavijava_rfc,
-    // which no other job on this instance uses, and from 04:45 that morning it
-    // could no longer reach the network share the interpreter lives on, while
-    // the share itself was fine. Most other jobs run on algorab and schedar.
+    // The job runs on algorab or schedar, where most other jobs on this
+    // Jenkins run. These are agent names. If a name matches no agent, Jenkins
+    // does not report an error: the build just waits in the queue forever,
+    // and neither the timeout below nor the failure email ever triggers. If
+    // this job goes quiet after this line is changed, check the build queue.
     //
-    // THESE ARE NODE NAMES, AND A NAME THAT MATCHES NOTHING IS SILENT. Jenkins
-    // lets an agent's name be used as a label, but a label no agent carries is
-    // not an error: the build waits in the queue for an agent that never
-    // comes. The timeout below does not start until an agent has been found -
-    // the build log shows it opening inside the node - so nothing ends that
-    // wait, and the post { failure } handler never runs. If this job goes
-    // quiet after a change to this line, look at the build queue before
-    // believing it is healthy.
-    //
-    // Everything this job needed from an agent - the interpreter path, git and
-    // reach to github.com past the proxy, object storage, the relay - was
-    // proven on zavijava_rfc and nowhere else. The first build on algorab
-    // settled two of them: the interpreter and its packages work there, and
-    // git is not installed at all, which is why CODE_SOURCE below defaults to
-    // object_storage. schedar has proven nothing yet.
-    //
-    // Still two machines, so the consequence worth remembering holds: THIS
-    // JOB CAN RUN ON A DIFFERENT MACHINE EVERY HOUR. Nothing it needs between
-    // polls may live on an agent's disk, which is why its deduplication state
-    // is kept in object storage. A state file would be silently wrong the
-    // first time the scheduler picked the other machine, and the symptom would
-    // be an email every hour - the one failure this job is written to avoid.
+    // The job can run on a different agent each hour, so nothing it needs
+    // between runs may be kept on an agent's disk. That is why its record of
+    // what it has sent is kept in object storage.
     agent { label 'algorab || schedar' }
 
     options {
-        // Hourly polling fills a build list quickly. Fifty builds is a little
-        // over two days, which is enough to see what happened around an alert
-        // without keeping a month of "nothing to do".
+        // Keep the last 50 builds (a little over two days of hourly runs).
         buildDiscarder(logRotator(numToKeepStr: '50'))
-        // A poll takes seconds. Anything past this is an unreachable relay or
-        // a hung connection, and it must not still be running when the next
-        // hour's build starts.
+        // A normal run takes seconds. Anything longer is a hung connection,
+        // and it must not still be running when the next hourly build starts.
         timeout(time: 15, unit: 'MINUTES')
         disableConcurrentBuilds()
-        // "Pipeline script from SCM" otherwise checks the repository out onto
-        // the agent before the first stage runs, and that is the exact step
-        // the first build died at. Skipping it is what lets this file be read
-        // from source control without asking the agent for anything new: the
-        // CONTROLLER fetches this one file with a lightweight checkout, and
-        // the agent still gets notify.py and config.yml from object storage.
-        //
-        // An agent-side checkout is still available, as CODE_SOURCE below, but
-        // it has to be chosen rather than inherited.
-        //
-        // Harmless on an inline pipeline script, which has no default checkout
-        // to skip.
+        // Do not check the repository out onto the agent automatically: the
+        // agents cannot reach GitHub. The code comes from object storage
+        // instead, or from an explicit checkout if CODE_SOURCE is 'git'.
+        // Has no effect on an inline pipeline script.
         skipDefaultCheckout()
     }
 
     triggers {
-        // Hourly, at a stable but arbitrary minute rather than on the hour.
-        // 'H' spreads the load instead of joining every other hourly job at
-        // the top of the hour.
+        // Hourly, at a fixed minute that Jenkins picks ('H'), rather than on
+        // the hour with every other hourly job.
         //
-        // HOURLY POLLING DOES NOT MEAN HOURLY EMAIL. The check job writes one
-        // status object a day, and notify.py mails only when the situation
-        // changes, so a failure lasting five days produces two messages - one
-        // alert, one resolution - whatever the poll frequency. What the
-        // frequency buys is latency.
-        //
-        // It is also what makes the grace periods in config.yml enforceable.
-        // schedule.checks_grace_hours is 2, and a job that looked once a day
-        // could not detect a two-hour delay at all. Polling every two hours is
-        // the floor; anything slower means raising those grace periods to
-        // match and accepting later detection. Change the two together or not
-        // at all.
+        // Hourly checking does not mean hourly email: notify.py only sends
+        // when something changes. Checking often just means alerts arrive
+        // sooner. The grace periods in config.yml (schedule.*_grace_hours)
+        // assume this job runs at least every hour or two; if you make it run
+        // less often, raise those too.
         cron('H * * * *')
     }
 
     parameters {
-        // Tick this on a manual "Build with Parameters" run to have the job
-        // report what it would send and send nothing. Scheduled builds use the
-        // default and send for real.
-        //
-        // A parameter rather than a stored setting, because it is for reading
-        // a message before it goes out rather than for holding the job back.
-        // What makes a testing period safe is pointing the ALERT_* credentials
-        // at a test address, so that a real send reaches one person.
+        // Tick this on a manual "Build with Parameters" run to see what would
+        // be sent without sending anything. Scheduled builds use the default
+        // and send for real.
         booleanParam(
             name: 'DRY_RUN',
             defaultValue: false,
             description: 'Report what would be sent and send nothing. Writes no state, so it cannot suppress a later real alert.'
         )
 
-        // Where notify.py and config.yml come from. Both routes are kept; this
-        // chooses which one a build uses.
+        // Where notify.py and config.yml come from.
         //
-        // 'object_storage' is the default again since 2026-09-10, as it was
-        // until 2026-08-24. A GitHub Actions workflow publishes both files and
-        // a checksum manifest under code/ on every push to main, and the fetch
-        // stage downloads and verifies them. It asks nothing of the agent but
-        // the interpreter and reach to the object storage endpoint - and that
-        // turned out to matter. When the job moved off zavijava_rfc onto
-        // algorab, the checkout failed because algorab has no git at all:
+        // 'object_storage' (the default): a GitHub Actions workflow
+        // (publish_notify_code.yml) uploads both files and a checksum manifest
+        // under code/ on every push to main, and the 'Fetch the code' stage
+        // downloads and checks them. This only needs Python and access to
+        // object storage on the agent.
         //
-        //     Cannot run program "git.exe" ... The system cannot find the
-        //     file specified
+        // The risk with this route: if that workflow ever stops running (for
+        // example an expired secret), the bucket keeps the old code and every
+        // build stays green. Each build logs the commit the code was published
+        // from; compare it with the latest commit on main now and then.
         //
-        // THE COST, AND IT IS WHY git WAS THE DEFAULT IN BETWEEN: this route
-        // can be stale. If the publish workflow ever stops firing - an edited
-        // paths filter, an expired secret - the bucket keeps serving old code
-        // and every build stays green while doing it. A notifier quietly
-        // running last month's routing table is the failure this project
-        // least wants. The fetch stage prints the commit the code was
-        // published from on every build, and that line is the one to compare
-        // against main. On the day of the switch the published notify.py and
-        // config.yml were byte for byte those on main.
-        //
-        // 'git' checks the repository out on the agent, and a checkout of main
-        // cannot be stale. It needs git installed on the agent, and no_proxy
-        // below to get past the NRS forward proxy Jenkins hands every agent:
-        //
-        //     Failed to connect to forwardproxy.nrs.bcgov port 23128: Timed out
-        //
-        // Proven on zavijava_rfc only. Worth making the default again if git
-        // is ever installed on algorab and schedar.
-        //
-        // THAT PUBLISH WORKFLOW MUST KEEP RUNNING. It is what every scheduled
-        // build runs.
+        // 'git': checks the repository out on the agent, so the code is always
+        // current. It needs git installed on the agent (algorab has none) and
+        // the no_proxy parameter below. Only worth making the default if git
+        // is installed on both agents.
         choice(
             name: 'CODE_SOURCE',
             choices: ['object_storage', 'git'],
             description: 'Where to get notify.py and config.yml. git needs git installed on the agent, and algorab has none.'
         )
 
-        // Git reads no_proxy from the environment and connects direct to
-        // whatever it names, so this is what lets the checkout bypass a proxy
-        // the agent cannot reach. It is used only when CODE_SOURCE is git,
-        // which since 2026-09-10 is a manual choice rather than the default -
-        // but keep it declared, for the reasons below.
+        // Only used when CODE_SOURCE is 'git'. Jenkins gives every agent a
+        // proxy that the agents cannot actually reach; no_proxy tells git to
+        // connect to github.com directly instead.
         //
-        // A PARAMETER RATHER THAN AN environment{} ENTRY, ON PURPOSE. Jenkins
-        // puts build parameters into the environment before the build starts,
-        // which is early enough for a checkout Jenkins performs by itself; an
-        // environment{} block is not. This job skips that checkout (see
-        // options above), so today either form would do - but the parameter
-        // form is the one that stays correct if the default checkout is ever
-        // turned back on.
+        // It must stay declared here. A declarative parameters block replaces
+        // the job's parameter list on every build, so a parameter added only
+        // in the Jenkins UI disappears after the next build.
         //
-        // AND IT MUST BE DECLARED HERE, not only on the job configuration
-        // screen. A declarative parameters block REPLACES the job's parameter
-        // list on every build, so a no_proxy added through the UI and missing
-        // from this file survives exactly until the first build and then
-        // disappears - and a checkout that worked once starts failing again
-        // with nothing on screen to say why.
-        //
-        // Lowercase, because that is the spelling libcurl and therefore git
-        // reads. It names github.com only, so the object storage calls - which
-        // go to a different host - are unaffected either way.
+        // Lowercase, because that is the spelling git reads. It only names
+        // github.com, so object storage requests are not affected.
         string(
             name: 'no_proxy',
             defaultValue: 'github.com',
@@ -184,147 +113,77 @@ pipeline {
     }
 
     environment {
-        // The deduplication state - what this job last sent mail about, and
-        // the thing that turns an hourly poll into occasional email - needs no
-        // setting here. It lives in object storage under the project's own
-        // notify/ prefix, so this job needs no writable directory anywhere and
-        // nothing that has to survive a workspace wipe, and it keeps working
-        // when the job lands on a different agent from one hour to the next.
         NOTIFY_ARGS = "${params.DRY_RUN ? '--dry-run' : ''}"
 
-        // EVERY SETTING BELOW COMES FROM THE JENKINS CREDENTIAL STORE.
+        // ALL SETTINGS BELOW COME FROM THE JENKINS CREDENTIAL STORE (the
+        // project folder's credentials). None of them belong in this public
+        // repository.
         //
-        // Some are secrets and some are not. What they have in common is that
-        // they are properties of the machine this runs on rather than of the
-        // project - an interpreter path, a mail relay, one address per
-        // notification role - and that none of them belongs in this
-        // repository, which is public. Internal paths and staff addresses stay
-        // out of it.
-        //
-        // One consequence to expect: Jenkins masks anything from the
-        // credential store, so a recipient list prints as **** in the build
-        // log, including in the dry-run report. Read the 'roles' line instead.
-        // It names data_owner, shared_inbox and developer in clear, which is
-        // what tells you the routing is right; the addresses themselves are
-        // checked in the credential store.
-        //
-        // Bound with credentials() here rather than in a withCredentials block
-        // so that they reach the post { failure } handler as well as the
-        // stages. That handler is the only thing that reports this job failing.
-        //
-        // EVERY ONE OF THESE MUST BE OF KIND "SECRET TEXT", and the wlw- name
-        // must be typed into the credential's ID field rather than left to
-        // Jenkins, which fills it with a UUID. Both mistakes are easy and only
-        // one of them is loud:
+        // Each credential must be of kind "Secret text", and its ID must be
+        // typed in exactly as below (Jenkins otherwise fills the ID with a
+        // random value):
         //
         //   wrong ID    -> the build fails with the bare ID, e.g.
         //                  "ERROR: wlw-s3-endpoint"
-        //   wrong kind  -> a username/password credential binds successfully,
-        //                  but to PYTHON_USR and PYTHON_PSW rather than to
-        //                  PYTHON, so the variable is simply empty and the
-        //                  failure arrives later and reads like something else
+        //   wrong kind  -> e.g. a username/password credential binds to
+        //                  PYTHON_USR / PYTHON_PSW instead of PYTHON, so the
+        //                  variable is empty and the error appears later
         //
-        // If any binding fails the whole block fails and nothing is bound,
-        // including the address the post { failure } handler needs. That
-        // handler prints a hint rather than throwing a second exception over
-        // the first, but the limit stands: a failure this early is visible as
-        // a red build and nothing more.
+        // Jenkins hides credential values in the build log, so recipient
+        // addresses show as ****, even in a dry run. The 'roles' line in the
+        // dry-run output shows which roles each email goes to.
+        //
+        // They are bound here, rather than in a withCredentials block, so the
+        // post { failure } section below can use them too. If any one of them
+        // cannot be found, none are bound, and the failure email cannot be
+        // sent (the build is just red).
 
-        // The interpreter. Called by full path rather than by activating a
-        // conda environment, which is safe here precisely because everything
-        // notify.py imports is pure Python and needs no activation. It would
-        // NOT be safe for anything importing arcpy, which needs its
-        // environment activated for the DLL search path. Nothing here does.
+        // Full path to the Python interpreter. Used directly, without
+        // activating a conda environment, which is fine because notify.py only
+        // uses pure-Python packages (it would not be fine for arcpy).
         PYTHON = credentials('wlw-notify-python')
 
-        // The same object storage key pair the GitHub Actions jobs hold. It is
-        // not scoped and cannot be, so "this job only reads status objects and
-        // writes one state object" is held in notify.py and asserted by
-        // tests/test_notify.py rather than by a permission.
+        // The same object storage keys the GitHub Actions jobs use.
         S3_NRS_ENDPOINT = credentials('wlw-s3-endpoint')
         S3_GSS_GEODRIVE_KEY_ID = credentials('wlw-s3-key-id')
         S3_GSS_GEODRIVE_SECRET_KEY = credentials('wlw-s3-secret-key')
 
-        // The relay, which is reachable from this host and from no GitHub
-        // runner - the whole reason this job exists outside Actions.
+        // The mail relay, and the address the emails are sent from.
         SMTP_HOST = credentials('wlw-smtp-host')
         SMTP_SENDER = credentials('wlw-smtp-sender')
 
-        // One per recipient role. config.yml maps each role to the NAME of its
-        // variable and never to an address, so pointing all three at a single
-        // test inbox for the first few days is a change here and nowhere else.
+        // Recipient addresses, one credential per role. Each can hold several
+        // addresses, separated by commas. config.yml says which role gets which
+        // alert and maps each role to one of these variable names; the
+        // addresses themselves live only here. To change who receives alerts,
+        // update these credentials in Jenkins - no code or config change is
+        // needed.
         ALERT_DATA_OWNER = credentials('wlw-alert-data-owner')
         ALERT_SHARED_INBOX = credentials('wlw-alert-shared-inbox')
         ALERT_DEVELOPER = credentials('wlw-alert-developer')
     }
 
-    // BY DEFAULT THE AGENT CHECKS NOTHING OUT, and that is the point of the
-    // fetch stage below.
-    //
-    // The agent that ran the first build could not reach github.com. It could
-    // reach object storage. So the bucket carries the code to it: a GitHub
-    // Actions workflow publishes notify.py and config.yml under the code/
-    // prefix on every push to main, and the fetch stage downloads them and
-    // checks them against a manifest.
-    //
-    // HOW THIS FILE ITSELF ARRIVES IS A SEPARATE QUESTION, and the two are
-    // worth keeping apart, because they depend on different machines.
-    // Defining the job as "Pipeline script from SCM" WITH LIGHTWEIGHT CHECKOUT
-    // TICKED asks nothing of the agent at all: the controller reads this one
-    // file straight from GitHub, and the controller has always been able to -
-    // it read this file on the very build that then died at the agent's
-    // checkout. Worth having, because the alternative is pasting this file
-    // into the job configuration by hand and trusting two copies to stay the
-    // same.
-    //
-    // If the job is instead defined as an inline pipeline script, the copy in
-    // the repository is still the canonical one - edit there, review there,
-    // then paste. A change made only in the job configuration is a change
-    // nobody can see.
-    //
-    // Either way, what the agent needs from its own machine is two things:
-    // reach to the object storage endpoint, and reach to the mail relay.
-    // CODE_SOURCE=git adds github.com to that list, which is why it is not
-    // the default.
     stages {
-        // The environment check runs FIRST, before the fetch. The fetch itself
-        // needs boto3, so an interpreter missing it would fail there with a
-        // traceback about downloading rather than with the sentence below.
+        // Runs first, because the fetch stage itself needs boto3.
         stage('Check the environment') {
             steps {
-                // FIRST, WHETHER THE INTERPRETER CAN BE REACHED AT ALL. It
-                // lives on a shared network drive, and when that share is
-                // unreachable cmd prints "The network path was not found" and
-                // the import check below then blames the packages - which
-                // were never looked at, because Python never started. The
-                // path is masked in the log, so this names the agent instead;
-                // the path itself is in the credential store.
+                // First check that the Python interpreter can be reached at
+                // all. It lives on a network share, and if the share is down,
+                // the package check below would give a misleading error.
                 bat '''if not exist "%PYTHON%" (echo. & echo The Python named by the wlw-notify-python credential cannot be reached from %NODE_NAME%, so Python never started and no package was checked. & echo If that path is on a network share, the share or its server is down or unreachable from this agent. Check the share, not the environment - nothing in this repository can fix it. & exit /b 1)'''
 
-                // This CHECKS the interpreter and never installs into it.
+                // Check that the packages notify.py needs are installed. This
+                // never installs anything: the interpreter is a shared
+                // environment managed by others (see jenkins/requirements.txt
+                // for what to do if a package is missing).
                 //
-                // The interpreter may be a managed environment shared with
-                // other work and not this project's to modify. Installing into
-                // one from a scheduled job would be an unreviewed change to
-                // somebody else's Python, repeated every hour. So the packages
-                // are a prerequisite, listed in jenkins/requirements.txt, and
-                // this stage exists to fail loudly at the top of the build if
-                // they ever stop being available. The alternative is an
-                // ImportError two stages later that reads like a code fault.
+                // ZoneInfo is actually created, not just imported, because
+                // that proves the timezone data (tzdata) is available. Windows
+                // has none built in, and notify.py's schedule checks depend on
+                // it.
                 //
-                // If something is missing and cannot be added to that
-                // environment, the way round it leaves the environment alone
-                // too: pip install --target into a directory this account
-                // owns, and put that directory in PYTHONPATH. It would need a
-                // binding of its own above, which is a two-line change.
-                //
-                // ZoneInfo is constructed rather than merely imported, because
-                // that is what actually proves the timezone database is
-                // reachable - Windows ships none of its own - and every
-                // staleness decision notify.py makes is timezone conversion.
-                //
-                // bat because this host is Windows. On a Linux agent every bat
-                // step becomes sh, and the timezone database is already there.
+                // 'bat' because the agents run Windows. On a Linux agent every
+                // 'bat' step would become 'sh'.
                 bat '''"%PYTHON%" -c "import boto3, yaml, zoneinfo; zoneinfo.ZoneInfo('America/Vancouver'); print('boto3, PyYAML and tzdata are all present')" || (echo. & echo The Python named by the wlw-notify-python credential cannot import something notify.py needs - jenkins/requirements.txt lists the three and says why. & echo Do not install into that environment if it is shared or managed. & echo Instead, pip install --target into a directory this account owns and set PYTHONPATH to it. & exit /b 1)'''
             }
         }
@@ -333,33 +192,29 @@ pipeline {
             when { expression { params.CODE_SOURCE != 'git' } }
 
             steps {
-                // THE DEFAULT ROUTE again since 2026-09-10, as it was until
-                // 2026-08-24; git was the default in between, and algorab has
-                // no git. Everything below is unchanged from when it was the
-                // only way the code could arrive.
+                // The default route. Downloads notify.py and config.yml from
+                // object storage, where publish_notify_code.py puts them on
+                // every push to main.
                 //
-                // The bucket and prefix are written out here rather than read
-                // from config.yml, because this is the step that fetches
-                // config.yml. Both are already in the repository in plain
-                // sight; neither is any use without the endpoint and keys,
-                // which are credentials.
+                // The bucket and prefix are written out here because this is
+                // the step that downloads config.yml, so it cannot read them
+                // from it. Both are also in config.yml, and are no use without
+                // the endpoint and keys.
                 //
-                // The files land in the layout notify.py expects - itself in
-                // jenkins/, config.yml beside it at the top - so the poll stage
-                // runs exactly the command it would have run after a checkout.
+                // The files are saved in the same layout as the repository
+                // (jenkins/notify.py, and config.yml one level up), so the
+                // next stage runs the same command whichever route was used.
                 //
-                // The manifest is read for two reasons: it names the commit the
-                // code came from, which the build log should say, and it
-                // carries a SHA-256 of each file. A truncated notify.py would
-                // fail on import and be obvious, but a truncated config.yml can
-                // still parse as valid YAML with whole sections missing, which
-                // would leave this job routing alerts by an incomplete table.
+                // The manifest gives the commit the code came from (printed in
+                // the build log) and a SHA-256 for each file. The checksum
+                // matters most for config.yml: a cut-off file can still be
+                // valid YAML with whole sections missing.
                 writeFile file: 'fetch_code.py', text: '''
 """Download the notification job's code from object storage.
 
 Published by publish_notify_code.py in GitHub Actions on every push to main.
-This runs before anything else in the build, so it uses boto3 and the standard
-library only - nothing from the repository is on disk yet.
+Runs before anything from the repository is on disk, so it only uses boto3
+and the standard library.
 """
 
 import hashlib
@@ -373,9 +228,9 @@ import boto3
 BUCKET = "gssgeodrive"
 CODE_PREFIX = "authorizations/backups/water_licensed_works/code/"
 
-# Published name -> where it goes in the workspace. The other half of this
-# mapping is PUBLISHED_FILES in publish_notify_code.py, and tests/test_notify.py
-# asserts the two still agree.
+# Published name -> where it goes in the workspace. The reverse of
+# PUBLISHED_FILES in publish_notify_code.py; tests/test_notify.py checks that
+# the two still match.
 WANTED = {"notify.py": "jenkins/notify.py", "config.yml": "config.yml"}
 
 
@@ -423,64 +278,26 @@ if __name__ == "__main__":
             when { expression { params.CODE_SOURCE == 'git' } }
 
             steps {
-                // THE DEFAULT ROUTE from 2026-08-24 to 2026-09-10, and a
-                // manual choice since: algorab, where the job now runs, has no
-                // git. It puts notify.py and
-                // config.yml in exactly the places the fetch stage would have
-                // put them, so the poll stage that follows neither knows nor
-                // cares which one ran, and the git plugin logs the revision it
-                // checked out - the same thing the manifest's code version
-                // line gives the other route, so every build still says which
-                // code produced its behaviour.
+                // Only used when CODE_SOURCE is 'git' (a manual choice). Puts
+                // notify.py and config.yml in the same places as the fetch
+                // stage, and the git plugin logs which commit it checked out.
                 //
-                // WHY IT WAS THE DEFAULT, and is worth going back to if git is
-                // ever installed on these agents: a
-                // checkout of main cannot be stale. The other route depends on
-                // a GitHub Actions workflow having published, and if that
-                // workflow ever stops firing the bucket keeps serving old code
-                // while every build stays green. A notifier quietly running
-                // last month's routing table is the failure this project least
-                // wants, and it is the one failure a checkout cannot have.
-                //
-                // What proved it possible: the agents are NOT blocked from
-                // github.com. Jenkins configures them with a forward proxy
-                // that times out from the agents themselves, and no_proxy
-                // makes git go direct instead. A successful build still logs
-                // "Setting http proxy: forwardproxy.nrs.bcgov:23128" right
-                // before the fetch, which is the proof - the proxy was set,
-                // and git ignored it for github.com. Proven on zavijava_rfc,
-                // the agent that produced the original failure.
-                //
-                // Four failures to tell apart if it is chosen and does not
-                // work. IN ALL FOUR THE FIX IS THE SAME AND TAKES ONE FIELD:
-                // set CODE_SOURCE to object_storage and the job carries on.
+                // If it fails, the fix is always the same: run again with
+                // CODE_SOURCE set to object_storage. Common errors:
                 //
                 //   Cannot run program "git.exe" ... cannot find the file
-                //       git is not installed on the agent, or not on its
-                //       PATH. Seen on algorab on 2026-09-10, and the reason
-                //       this is no longer the default.
+                //       git is not installed on this agent (true of algorab).
                 //
                 //   "Failed to connect to forwardproxy.nrs.bcgov port 23128"
-                //       no_proxy is not reaching git. Check the job still
-                //       lists it as a parameter - a build of a revision of
-                //       this file without it will have taken it away - and
-                //       that it is spelled in lowercase.
+                //       no_proxy is not reaching git. Check it is still a
+                //       parameter of this job and is spelled in lowercase.
                 //
-                //   a timeout or a refusal naming github.com itself
-                //       direct egress to github.com has been closed off. It
-                //       was open on 2026-08-24; the proxy is the sanctioned
-                //       route and this bypasses it, so this is the failure to
-                //       expect eventually. Object storage is unaffected, which
-                //       is exactly why it is still published to.
+                //   a timeout or refusal naming github.com
+                //       the agent can no longer reach GitHub directly.
                 //
                 //   "No such property: scm"
-                //       this job is defined as an inline Pipeline script, so
-                //       there is no SCM configuration to check out and
-                //       CODE_SOURCE has to stay on object_storage.
-                //
-                // Whichever it is, nothing is stranded, because the publish
-                // workflow keeps the bucket current whether or not any build
-                // is reading from it.
+                //       the job is set up as an inline pipeline script, which
+                //       has nothing to check out.
                 echo "Checking out with no_proxy=${params.no_proxy}"
                 checkout scm
             }
@@ -488,15 +305,9 @@ if __name__ == "__main__":
 
         stage('Poll and notify') {
             steps {
-                // Everything this needs is already bound in the environment
-                // above.
-                //
-                // No shell tracing anywhere in this file. A build log is
-                // readable by anyone with access to this Jenkins, and an
-                // echoed command line would put the object storage key in it.
-                // Jenkins masks a credential on an exact string match only, so
-                // it will not catch one that has been re-encoded on the way
-                // into a traceback.
+                // Never turn on command echoing in this file. Anyone with
+                // access to this Jenkins can read build logs, and Jenkins only
+                // hides a credential when it appears exactly as stored.
                 bat '"%PYTHON%" jenkins/notify.py %NOTIFY_ARGS%'
             }
         }
@@ -504,25 +315,16 @@ if __name__ == "__main__":
 
     post {
         failure {
-            // The one failure nothing else covers: this job itself. Every
-            // other problem in the pipeline is detected by something
-            // downstream of it, and a notifier that has stopped is detected by
-            // nothing - so it goes to the developer, who is the only person
-            // able to act on it.
+            // If this job itself fails, nothing else will report it, so email
+            // the developer.
             //
-            // The core `mail` step rather than emailext, so this needs no
-            // plugin beyond what a stock Jenkins has. It uses Jenkins' own
-            // SMTP configuration rather than SMTP_HOST, deliberately: the two
-            // are configured separately, and this one has to keep working on a
-            // build where notify.py never got far enough to read a setting.
-            // If these never arrive, that Jenkins-level mail configuration is
-            // the thing to check.
+            // Uses the built-in 'mail' step, which needs no extra plugin. It
+            // sends through Jenkins' own mail settings, not SMTP_HOST, so it
+            // still works when notify.py never started. If these emails never
+            // arrive, check the Jenkins mail settings.
             //
-            // Guarded, because a build that fails while binding the
-            // environment above has no address to send to. Calling mail with
-            // an empty recipient throws, which buries the real failure under a
-            // second stack trace - the opposite of what a failure handler is
-            // for.
+            // If the build failed before the credentials were bound, there is
+            // no address to send to, so it only prints a hint instead.
             script {
                 if (env.ALERT_DEVELOPER) {
                     mail(

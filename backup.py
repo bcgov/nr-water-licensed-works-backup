@@ -1,29 +1,29 @@
 """Backup of the WATER_LICENSED_WORKS hosted feature layers.
 
-Runs Mon/Wed/Fri after business hours and before the nightly staging push.
-One run exports both layers to File Geodatabases, validates the artifacts,
-writes a manifest and a service definition, uploads the set under a new
-date-stamped prefix, promotes to the monthly and yearly tiers where
-eligible, and prunes old sets last.
+Runs Monday, Wednesday and Friday evening, after business hours and before
+the nightly push to the staging database. One run exports both layers to File
+Geodatabases, validates them, writes a manifest and a service definition,
+uploads the set under a new date-stamped prefix, promotes it to the monthly
+and yearly tiers where eligible, and deletes old sets last.
 
     python run_backup.py
 
-Read-only with respect to the production feature layers. The one write of
-any kind is item.export(), which creates a temporary item in the backup
-account's own content folder and is deleted again as soon as it has been
-downloaded. Nothing here deletes, appends to, updates, calculates or
-truncates a single feature, and there is no restore path in this module -
-recovery is a manual decision made by the data owner.
+Read-only with respect to the production feature layers. The only thing it
+creates in ArcGIS Online is the temporary export item from item.export(),
+in the backup account's own content, and it deletes that item as soon as it
+has been downloaded. Nothing here deletes, adds, updates, calculates or
+truncates a feature, and there is no restore code in this module. Restoring
+is a manual decision made by the data owner.
 
-Two rules shape the order of everything below:
+Two rules decide the order of the steps below:
 
-Nothing old is touched until the new set is uploaded and verified, so a run
-that dies part way leaves the previous set whole.
+1. Nothing old is touched until the new set is uploaded and verified, so a
+   run that stops part way leaves the previous sets as they were.
 
-A run is all-or-nothing across the two layers. They are independent feature
-services exported separately, so one can succeed while the other fails.
-Nothing is published unless both artifacts are in hand and valid, because a
-half-populated dated prefix would look complete to a future restore.
+2. Both layers or nothing. The two layers are separate services exported
+   one after the other, so one can succeed while the other fails. Nothing is
+   uploaded unless both exports are valid, because a half-complete backup
+   folder would look complete to someone restoring from it later.
 
 Needs config.yml, the AGOL credentials and the object storage credentials.
 """
@@ -46,8 +46,7 @@ from arcgis.gis import GIS
 
 import storage
 # Shared with checks.py. They live in status.py because checks.py must not
-# import this module - pyogrio is a GDAL dependency with no business on the
-# NRIDS server in Phase 2 - and status.py is the one module both jobs import.
+# import this module (it would pull in pyogrio / GDAL).
 from status import (
     local_date_stamp,
     resolve_code_version,
@@ -62,12 +61,11 @@ logger = logging.getLogger("backup")
 MANIFEST_NAME = "manifest.json"
 SERVICEDEF_NAME = "servicedef.json"
 
-# Bumped if the shape of manifest.json changes, so a future reader can tell
-# an old manifest from a malformed one.
+# Increase this if the structure of manifest.json changes, so a later reader
+# can tell an older manifest from a broken one.
 MANIFEST_VERSION = 1
 
-# Hash and copy in 1 MB blocks rather than reading a 14.5 MB artifact into
-# memory whole.
+# Read files in 1 MB blocks rather than loading a whole artifact into memory.
 BLOCK_BYTES = 1024 * 1024
 
 
@@ -75,12 +73,10 @@ BLOCK_BYTES = 1024 * 1024
 class BackupResult:
     """The outcome of one backup run.
 
-    status is PASS or SYSTEM_FAIL and nothing else. The five statuses in
-    DESIGN.md 7.1 are shared with the check job, but a backup run cannot
-    reach a verdict about the data - it copies whatever is there. Whether
-    the data is good is the check job's question, which is exactly why
-    promotion needs a PASS from that job rather than a successful export
-    from this one.
+    status is PASS or SYSTEM_FAIL, nothing else. A backup copies whatever
+    data is there and does not judge it. Whether the data is good is the
+    check job's decision, which is why monthly promotion looks at that day's
+    check result and not at the backup result.
 
     summary is one line written for a non-technical reader, because it
     becomes the body of the alert email.
@@ -103,8 +99,8 @@ def connect_to_agol(config):
 
 
 def sha256_of_file(path):
-    """SHA-256 of a file, read in blocks so an artifact is never held in
-    memory in full. Recorded in the manifest and re-checked after upload."""
+    """SHA-256 of a file, read in blocks so the whole file is never held in
+    memory. Recorded in the manifest and checked again after upload."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         block = handle.read(BLOCK_BYTES)
@@ -118,9 +114,9 @@ def wait_for_export(export_item, job_id, layer_key, settings):
     """Poll an export job until it finishes, or give up at the configured
     timeout.
 
-    The timeout is ours because the arcgis package has none: export(wait=True)
-    polls every two seconds forever, so an AGOL queue that never drains would
-    hang a scheduled run indefinitely.
+    The timeout is needed because the arcgis package has none:
+    export(wait=True) checks every two seconds with no limit, so an AGOL
+    export queue that never clears would hang the scheduled run.
     """
     deadline = time.time() + settings["export_timeout_minutes"] * 60
     started = time.time()
@@ -158,22 +154,23 @@ def export_layer(gis, item, layer_key, config, work_dir):
     """Export one layer to a File Geodatabase, download it, and return the
     path to the zip along with the time the export was requested.
 
-    FGDB because it is the only offered format that preserves field types,
-    nulls, coded-value domains and subtypes. It does not capture the hosted
-    service's own configuration - symbology, sharing, sync, item ID - which
-    is what servicedef.json is for and why a restore keeps the existing
-    hosted item rather than replacing it.
+    File Geodatabase is the only available format that keeps field types,
+    nulls, coded-value domains and subtypes. It does not keep the hosted
+    service's own settings (symbology, sharing, sync, item ID). That is what
+    servicedef.json is for, and why a restore keeps the existing hosted item
+    rather than replacing it.
 
-    Asynchronous on purpose: see wait_for_export. Duration cannot be
-    predicted from the data. The two measured exports took 22.6 and 54.5
-    minutes on the same afternoon, and the larger layer was the faster one.
+    The export is started without waiting and then checked by
+    wait_for_export. How long it takes cannot be predicted from the data
+    size: two exports on the same afternoon took 22.6 and 54.5 minutes, and
+    the larger layer was the faster one.
     """
     settings = config["backup"]
     requested_at = utc_now()
 
-    # The backup account already holds 19 File Geodatabase items left over
-    # from manual exports going back to 2022, titled exactly like the layers.
-    # The run stamp keeps ours identifiable for the minutes it exists.
+    # The backup account also holds older File Geodatabase items from manual
+    # exports, with the same titles as the layers. Adding the run time to the
+    # title makes this job's temporary item easy to tell apart.
     title = f"{item.title}_backup_{utc_stamp(requested_at).replace(':', '')}"
 
     logger.info("%s: requesting File Geodatabase export", layer_key)
@@ -196,18 +193,17 @@ def export_layer(gis, item, layer_key, config, work_dir):
                 f"produced no file. Nothing has been published."
             )
     finally:
-        # Always, including after a timeout or a failed download. Deleted by
-        # the item ID this export returned and never by searching for a title
-        # or a type - a search would find the account owner's own 19 manual
-        # exports and destroy them.
+        # Always runs, including after a timeout or a failed download. The
+        # item is deleted by the exact ID this export returned, never by
+        # searching for a title or type, which could match and delete the
+        # account owner's own manual exports.
         try:
             export_item.delete()
             logger.info("%s: deleted the temporary AGOL export item", layer_key)
         except Exception as exc:
-            # A leftover export item is clutter in the account, not a problem
-            # with the backup. Say so loudly enough that someone can remove
-            # it by hand, but do not fail a good run over it, and do not let
-            # it replace whatever error brought us here.
+            # A leftover export item is clutter, not a problem with the
+            # backup. Log a warning so someone can delete it by hand, but do
+            # not fail the run for it, and do not hide the original error.
             logger.warning(
                 "%s: could not delete the temporary AGOL export item %s (%s). "
                 "Delete it by hand - it is the only item with that ID.",
@@ -218,21 +214,19 @@ def export_layer(gis, item, layer_key, config, work_dir):
 
 
 def validate_artifact(zip_path, live_count, layer_key, config, work_dir):
-    """Prove the downloaded artifact is intact and a faithful snapshot.
+    """Confirm the downloaded file is complete and matches the live layer.
 
-    What this establishes, and what it does not: an artifact that passes
-    every step below is *intact*, not *correct*. A perfect snapshot of
-    already-corrupt data passes all of it cleanly. That is the reason
-    promotion to the monthly tier additionally requires a passing data check
-    (DESIGN.md 6.4), and the reason this function is not called a data check.
+    Passing these checks means the file is *intact*, not that the data in it
+    is *correct*. An exact copy of already-damaged data passes all of them.
+    That is why promotion to the monthly tier also looks at the day's check
+    result.
     """
     validation = config["backup"]["validation"]
 
     with zipfile.ZipFile(zip_path) as archive:
-        # testzip() checks the CRC of every member. This is what proves the
-        # download completed rather than stopping part way - a size check
-        # alone passes a truncated transfer that happens to end on a
-        # plausible boundary.
+        # testzip() checks the CRC of every file in the zip, which proves the
+        # download finished. A size check alone can miss a download that was
+        # cut off.
         corrupt_member = archive.testzip()
         if corrupt_member:
             raise ValueError(
@@ -243,9 +237,9 @@ def validate_artifact(zip_path, live_count, layer_key, config, work_dir):
         extract_dir = Path(work_dir) / f"{layer_key}_extracted"
         archive.extractall(extract_dir)
 
-    # The exported geodatabase is named with a GUID -
-    # c9ad3cfa-5f69-47f7-a38d-ece32a4f80a4.gdb - and not with anything derived
-    # from the layer, so it is found by extension. Never look for a name.
+    # AGOL names the exported geodatabase with a random GUID
+    # (e.g. c9ad3cfa-5f69-47f7-a38d-ece32a4f80a4.gdb), not after the layer,
+    # so it is found by its .gdb extension.
     geodatabases = [path for path in extract_dir.rglob("*.gdb") if path.is_dir()]
     if len(geodatabases) != 1:
         raise ValueError(
@@ -254,8 +248,8 @@ def validate_artifact(zip_path, live_count, layer_key, config, work_dir):
             f"export contains. Nothing has been published."
         )
 
-    # pyogrio reads the geodatabase through GDAL's OpenFileGDB driver, which
-    # needs no arcpy - unavailable on a GitHub runner.
+    # pyogrio reads the geodatabase with GDAL's OpenFileGDB driver, so arcpy
+    # is not needed (it is not available on a GitHub runner).
     layers_in_gdb = pyogrio.list_layers(geodatabases[0])
     if len(layers_in_gdb) != 1:
         raise ValueError(
@@ -281,9 +275,9 @@ def validate_artifact(zip_path, live_count, layer_key, config, work_dir):
             f"has been published."
         )
 
-    # A live count and an export taken up to an hour apart will legitimately
-    # differ by an edit or two: lines was seen at 142,522 and 142,523 within
-    # one hour. Hence a tolerance rather than equality.
+    # The live count and the export can be up to an hour apart, and people
+    # keep editing in between, so a small difference is normal. Hence a
+    # tolerance rather than an exact match.
     drift_percent = 100.0 * abs(exported_count - live_count) / live_count
     if drift_percent > validation["count_tolerance_percent"]:
         raise ValueError(
@@ -311,8 +305,8 @@ def validate_artifact(zip_path, live_count, layer_key, config, work_dir):
 
 
 def write_json(path, payload):
-    """Write one of the small JSON side files, sorted and indented so that a
-    person can read it and a diff between two runs is legible."""
+    """Write one of the small JSON files, sorted and indented so a person can
+    read it and compare two runs easily."""
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, sort_keys=True)
     return path
@@ -321,12 +315,11 @@ def write_json(path, payload):
 def verify_uploaded(store, key, local_path, work_dir):
     """Confirm what is in the bucket matches what was sent: size, then bytes.
 
-    The size comes from a head request. The checksum needs the object back
-    again - this storage offers no server-side SHA-256, and an ETag is an MD5
-    only for a single-part upload, which the 14.5 MB lines artifact is not.
-    At a few seconds against an export measured in tens of minutes, reading
-    it back is free, and it is the difference between "the bytes were sent"
-    and "the backup can be read".
+    The size comes from a head request. For the checksum the file has to be
+    downloaded again: this storage does not provide a SHA-256, and the ETag
+    is only an MD5 for single-part uploads (the lines artifact is uploaded in
+    several parts). Downloading takes a few seconds, and it proves the backup
+    can actually be read back.
     """
     local_size = local_path.stat().st_size
     stored_size = storage.key_size(store, key)
@@ -352,11 +345,11 @@ def publish_set(store, config, work_dir, date_stamp, file_names):
     """Upload the set under its dated prefix and confirm every object.
 
     Nothing old is touched here. Uploading and verifying before anything is
-    promoted or pruned is what makes a failed run harmless (DESIGN.md 6.5).
+    promoted or pruned means a failed run cannot damage existing backups.
 
-    manifest.json goes last on purpose: its presence is what makes a dated
-    prefix complete, so a set interrupted half way can be recognised as one
-    rather than mistaken for a backup.
+    manifest.json is uploaded last (the caller lists it last). A backup
+    folder without a manifest is therefore an incomplete upload, not a
+    backup.
     """
     rotating = config["storage"]["paths"]["rotating"]
     published = []
@@ -373,10 +366,9 @@ def publish_set(store, config, work_dir, date_stamp, file_names):
 def set_names_in(store, tier_path):
     """The set folders under a tier, oldest first: ['2026-08-12', '2026-08-14'].
 
-    Date-stamped names sort chronologically as text, which is what pruning
-    and promotion both rely on. The 0-byte placeholder object that lives at
-    the project prefix is already dropped by storage.list_keys; counting it
-    here would make every "how many sets are there" answer one too many.
+    Date-stamped names sort by date when sorted as text, which pruning and
+    promotion rely on. storage.list_keys already skips empty placeholder
+    objects, so they are not counted as sets.
     """
     names = set()
     for key in storage.list_keys(store, tier_path):
@@ -399,8 +391,10 @@ def copy_set(store, source_prefix, destination_prefix):
 def parse_status_key(key):
     """The UTC time a status object was written, read from its own key.
 
-    Keys look like 'status/checks-2026-08-14T23:05:00Z.json'. Returns None
-    for anything that does not, so a stray object cannot derail a run.
+    Keys look like 'status/checks-2026-08-14T23:05:00Z.json'. Only check
+    statuses are read; backup statuses return None on purpose (see JOBS in
+    status.py). Returns None for anything else too, so a stray object cannot
+    break a run.
     """
     name = key.rsplit("/", 1)[-1]
     if not name.startswith("checks-") or not name.endswith(".json"):
@@ -421,14 +415,14 @@ def read_status(store, key):
 
 
 def check_status_on(store, config, date_stamp):
-    """The check outcome paired with a rotating set, or None if none ran.
+    """The result of the check that ran on the same local date as a rotating
+    set, or None if no check ran that day.
 
-    Status objects are named with a UTC timestamp while a rotating set is
-    stamped with the local date, so the two are matched by converting the
-    timestamp back to the configured zone. A check that ran at 16:05 in
-    Vancouver is stamped 23:05Z the same day, but one that ran at 19:00 is
-    stamped 02:00Z the next - matching on the text of the key would file that
-    run under the wrong date and promote against the wrong day's verdict.
+    Status objects are named with a UTC time, while rotating sets are named
+    with the local date, so the UTC time is converted to local time before
+    comparing. A check at 19:00 in Vancouver is stamped 02:00Z the next day;
+    comparing the text of the key would match it with the wrong day.
+    If more than one check ran that day, the latest one is used.
     """
     zone = ZoneInfo(config["timezone"])
     paired = []
@@ -444,8 +438,9 @@ def check_status_on(store, config, date_stamp):
 def latest_check_status(store, config):
     """The most recent check outcome, whichever day it ran on.
 
-    Pruning pauses while this is DATA_FAIL, so that an unresolved incident
-    cannot quietly evict the last good copy while the alert goes unactioned.
+    Pruning pauses while this is DATA_FAIL, so an unresolved problem cannot
+    cause the last good backups to be deleted while nobody has acted on the
+    alert yet.
     """
     written = [
         (parse_status_key(key), key)
@@ -460,23 +455,16 @@ def latest_check_status(store, config):
 def promote_monthly(store, config, date_stamp, details):
     """Promote the month's first eligible rotating set to the monthly tier.
 
-    The rule is the first rotating set of the calendar month whose paired
-    check outcome is one of promotion.promote_on - not merely the first set
-    with a valid artifact. Artifact validation proves the zip is intact; a
-    faithful snapshot of corrupt data passes it cleanly. Promoting on that
-    basis would make corrupt data the monthly anchor that the check job's
-    comparison is measured against for the rest of the month, so the
-    reference for "normal" would itself be wrong.
+    The rule: the first rotating set of the calendar month whose same-day
+    check result is in promotion.promote_on (PASS or WARN in config.yml).
+    A valid file is not enough. An exact copy of damaged data is still a
+    valid file, and the monthly copy is also what the check job compares
+    against, so a bad monthly copy would make "normal" itself wrong. The
+    reasoning for which results are allowed is next to promote_on in
+    config.yml.
 
-    What that list holds is a judgement rather than a mechanism, so it lives
-    in config.yml with the reasoning next to it. In short: only a verdict
-    that the data is wrong blocks the archive. It was PASS alone until
-    2026-08-19, which also refused a WARN - a severity defined as below the
-    action threshold, and one that can persist for weeks against the 30-day
-    median after a single legitimate bulk load.
-
-    A copy, not a second export: exporting again would produce a different
-    snapshot taken at a different moment.
+    This copies the rotating set; it does not export again, which would give
+    a different snapshot from a different time.
     """
     month = date_stamp[:7]
     monthly_path = config["storage"]["paths"]["monthly"]
@@ -502,8 +490,8 @@ def promote_monthly(store, config, date_stamp, details):
             )
             return
 
-    # Not a failure. Promotion simply retries on the next backup run, which
-    # is why the tier needs no scheduled job of its own.
+    # Not a failure. Promotion is tried again on the next backup run, so the
+    # monthly tier needs no scheduled job of its own.
     details.append(f"no rotating set of {month} has an eligible check yet, monthly not promoted")
     day_of_month = int(date_stamp[8:10])
     if day_of_month >= config["promotion"]["no_candidate_alert_days"]:
@@ -519,9 +507,9 @@ def promote_monthly(store, config, date_stamp, details):
 def promote_yearly(store, config, date_stamp, details):
     """Promote the year's first monthly set to the yearly tier.
 
-    Promoted from a monthly set rather than from a rotating one, so the
-    yearly artifact inherits the passing check the monthly promotion already
-    required. This tier is never pruned automatically.
+    Copied from a monthly set rather than a rotating one, so the yearly copy
+    has already passed the monthly promotion rule. This tier is never pruned
+    automatically.
     """
     year = date_stamp[:4]
     yearly_path = config["storage"]["paths"]["yearly"]
@@ -562,9 +550,9 @@ def prune_tier(store, tier_path, keep, details):
 def prune_metrics(store, config, details):
     """Drop metrics files past their retention horizon.
 
-    Metrics are a few KB each and the horizon is far beyond the 30-day trend
-    window the check job compares against, so this cannot remove history a
-    check still needs.
+    Metrics files are a few KB each, and the retention period is much longer
+    than the 30-day window the check job compares against, so this never
+    removes history a check still needs.
     """
     days = config["retention"]["metrics_days"]
     if not days:
@@ -594,21 +582,20 @@ def prune_metrics(store, config, details):
 def prune(store, config, latest_status, details):
     """Delete sets beyond the retention counts.
 
-    Runs last, after the new set is published and verified, so a failure here
-    can never cost the last good copy.
+    Runs last, after the new set is uploaded and verified, so a failure here
+    can never cost the latest good copy.
 
-    All deletion in this project happens here and in storage.delete_key. The
-    bucket issues a single full-access key pair, so there is no permission
-    boundary between this code and the backups - keeping the logic in one
-    place, explicit about what it removes, is the mitigation that is actually
-    available (DESIGN.md 6.6).
+    All deletion of backups in this project happens here, through
+    storage.delete_key. The storage key pair has full access, so no
+    permission protects the backups from this code. Keeping all deletion in
+    one place, with every deleted key logged, makes it easy to review.
     """
     retention = config["retention"]
 
     if latest_status == "DATA_FAIL" and retention["pause_prune_on_data_fail"]:
-        # An unresolved incident must not quietly evict the last good copy
-        # while nobody is acting on the alert. The ceiling keeps that from
-        # becoming unbounded growth.
+        # While a data problem is open, keep extra rotating sets so the last
+        # good copies are not deleted. rotating_sets_max stops this growing
+        # without limit.
         keep_rotating = retention["rotating_sets_max"]
         message = (
             f"pruning paused: the most recent check status is DATA_FAIL, so "
@@ -622,17 +609,17 @@ def prune(store, config, latest_status, details):
 
     prune_tier(store, config["storage"]["paths"]["rotating"], keep_rotating, details)
     prune_tier(store, config["storage"]["paths"]["monthly"], retention["monthly_sets"], details)
-    # The yearly tier is deliberately absent: yearly_sets is null because the
-    # last-resort tier is never pruned automatically.
+    # The yearly tier is not pruned: yearly_sets is null in config.yml
+    # because yearly copies are kept indefinitely.
     prune_metrics(store, config, details)
 
 
 def run_backup(config):
     """Run one backup and return a BackupResult.
 
-    The order is fixed by DESIGN.md 6.5: export and validate both layers,
-    then publish, then promote, then prune. Nothing before the publish step
-    writes to the bucket, and nothing before the prune step deletes anything.
+    The order is: export and validate both layers, then upload, then
+    promote, then prune. Nothing before the upload step writes to the
+    bucket, and nothing before the prune step deletes anything.
     """
     started = utc_now()
     code_version = resolve_code_version()
@@ -670,9 +657,9 @@ def run_backup(config):
                     )
                 layer = item.layers[layer_config["layer_index"]]
 
-                # Live, not the cached property: infoInEstimates declares the
-                # cached count an estimate, and an estimate compared against a
-                # real artifact count would fail validation for no reason.
+                # A live query, not the cached layer property. The service
+                # marks its cached count as an estimate (infoInEstimates),
+                # and an estimate could fail validation for no real reason.
                 live_count = layer.query(where="1=1", return_count_only=True)
 
                 zip_path, exported_at = export_layer(gis, item, layer_key, config, work_dir)
@@ -690,9 +677,9 @@ def run_backup(config):
                     exported_utc=utc_stamp(exported_at),
                     schema_fingerprint=schema_fingerprint(layer.properties),
                 )
-                # The service-level block is kept as well as the layer one:
-                # syncEnabled and the capability set live on the service and
-                # are absent from the layer JSON entirely.
+                # Both the service and the layer definitions are kept, because
+                # some settings (syncEnabled, capabilities) exist only at the
+                # service level.
                 service_definitions[layer_key] = {
                     "service": dict(FeatureLayerCollection.fromitem(item).properties),
                     "layer": dict(layer.properties),
@@ -708,7 +695,7 @@ def run_backup(config):
                 [reason], date_stamp, code_version,
             )
 
-        # Both layers are in hand and valid. Only now does anything get written.
+        # Both layers are downloaded and valid. Only now is anything written.
         write_json(work_dir / MANIFEST_NAME, {
             "manifest_version": MANIFEST_VERSION,
             "date_stamp": date_stamp,
@@ -716,18 +703,17 @@ def run_backup(config):
             "run_completed_utc": utc_stamp(utc_now()),
             "code_version": code_version,
             "portal": config["agol"]["url"],
-            # Two independent feature services, exported one after the other:
-            # there is no instant at which both artifacts are consistent with
-            # each other. Each layer carries its own export time so that a
-            # reader can see the gap rather than assume there is none.
+            # The two layers are exported one after the other, so they are
+            # not from exactly the same moment. Each layer records its own
+            # export time so the gap is visible.
             "layers": layer_facts,
         })
         write_json(work_dir / SERVICEDEF_NAME, {
             "captured_utc": utc_stamp(utc_now()),
             "code_version": code_version,
-            # Reference material for a manual service rebuild if the hosted
-            # service itself is ever lost. Not a restore input - a restore
-            # keeps the existing hosted item.
+            # Reference for rebuilding the hosted service by hand if it is ever
+            # lost. The restore tool does not use it; a restore keeps the
+            # existing hosted item.
             "layers": service_definitions,
         })
 
@@ -738,9 +724,8 @@ def run_backup(config):
                     "%s%s/ already holds a set; this run replaces it",
                     rotating_path, date_stamp,
                 )
-            # Taken from the manifest rather than rebuilt from the layer
-            # names, so that what is uploaded and what the manifest says was
-            # uploaded cannot drift apart.
+            # Taken from the manifest data, so the files uploaded always match
+            # the files the manifest lists.
             artifacts = [facts["artifact"] for facts in layer_facts.values()]
             publish_set(
                 store, config, work_dir, date_stamp,
@@ -758,7 +743,7 @@ def run_backup(config):
                 [reason], date_stamp, code_version,
             )
 
-    # Everything below runs only because the new set is uploaded and verified.
+    # Everything below runs only after the new set is uploaded and verified.
     try:
         promote_monthly(store, config, date_stamp, details)
         promote_yearly(store, config, date_stamp, details)

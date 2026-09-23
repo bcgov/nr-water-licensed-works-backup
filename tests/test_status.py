@@ -2,21 +2,17 @@
 
     python -m pytest tests -q
 
-Two contracts are covered here, and the second one is the reason this file
-exists.
+Two things are checked here.
 
-The shape of the object, because jenkins/notify.py reads it directly and
-carries no interpretation logic of its own: it reads `status`, looks up the
-recipients in config.yml and sends `summary` as the email body. A field that
-quietly changes name breaks the notifier on a day when something is already
-wrong.
+The structure of the object. jenkins/notify.py reads it directly: it reads
+`status`, looks up the recipients in config.yml, and sends `summary` as the
+email body. A renamed field would break the notification job.
 
-And the naming of the key, because backup.py pairs a rotating set with a
-check by matching the 'checks-' prefix on a status key. A backup run's own
-status object named checks-* would be read as a data check that passed, and
-a corrupt set would be promoted to the monthly anchor. Nothing raises, no log
-line looks wrong, and the anchor is what the rest of the month's trend
-comparison is measured against.
+The name of the key. backup.py finds the check result for a backup by
+looking for status keys that start with 'checks-'. If a backup run's own
+status object were named checks-*, it would be read as a check that passed,
+and a backup of bad data could be promoted to the monthly tier with no error
+anywhere.
 
 Nothing here touches the network. The listing tests use a hand-written
 stand-in for the boto3 client, in the same shape as test_storage.py's.
@@ -103,8 +99,8 @@ def store_holding(objects):
 # ---------------------------------------------------------------------------
 
 def test_the_status_object_is_the_shape_the_notifier_reads():
-    """DESIGN.md 8.3, field for field. Adding one here is adding one that
-    jenkins/notify.py may come to depend on."""
+    """Field for field. jenkins/notify.py reads this structure, so check it
+    before renaming or removing a field."""
     written = status.build_status(status.CHECKS_JOB, check_result(), AFTERNOON)
 
     assert set(written) == {
@@ -153,8 +149,8 @@ def test_the_failures_list_is_not_repeated_alongside_the_details():
 
 
 def test_the_object_is_json_and_holds_no_measurements():
-    """It is read hourly by a job whose whole point is that it stays small.
-    The measurements have their own file under metrics/."""
+    """It is read every hour, so it is kept small. The measurements have
+    their own file under metrics/."""
     written = status.build_status(status.CHECKS_JOB, check_result(), AFTERNOON)
     text = json.dumps(written)
     assert "metrics" not in written
@@ -178,9 +174,8 @@ def test_the_workflow_url_is_built_from_the_three_actions_variables(monkeypatch)
 
 
 def test_off_actions_the_workflow_url_is_null(monkeypatch):
-    """A hand run and the Phase 2 call from the NRIDS server set none of them.
-    Null, rather than a URL assembled from whatever happened to be set, which
-    would 404."""
+    """A run outside GitHub Actions sets none of them. The result is None,
+    not a broken link built from whatever happened to be set."""
     for name in ACTIONS_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     assert status.workflow_run_url() is None
@@ -205,8 +200,8 @@ def test_a_partial_actions_environment_is_still_null(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_the_key_is_the_run_id_and_cannot_drift_from_it():
-    """The identifier inside the file and the name of the object are the same
-    string by construction, so a reader who has one has the other."""
+    """The run_id inside the file and the object's name are always the same
+    string."""
     key = status.status_key(CONFIG, status.CHECKS_JOB, AFTERNOON)
     written = status.build_status(status.CHECKS_JOB, check_result(), AFTERNOON)
     assert key == "status/checks-2026-08-14T23:05:00Z.json"
@@ -230,8 +225,8 @@ def test_a_sub_second_moment_still_produces_a_parseable_key():
 
 
 def test_a_backup_status_key_is_ignored_by_the_pairing():
-    """The whole point of the job prefix. A backup PASS says the export
-    worked, not that the data is good."""
+    """This is why the job name is in the key. A backup PASS only says the
+    export worked, not that the data is good."""
     key = status.status_key(CONFIG, status.BACKUP_JOB, AFTERNOON)
     assert key == "status/backup-2026-08-14T23:05:00Z.json"
     assert backup.parse_status_key(key) is None
@@ -352,9 +347,8 @@ def module_imports(name):
 
 
 def test_status_imports_nothing_but_storage_and_the_standard_library():
-    """This is what lets checks.py import status.py at all. If status.py ever
-    imports backup.py, checks.py inherits pyogrio and the Phase 2 call from
-    the NRIDS server needs GDAL to run a few queries."""
+    """This is what lets checks.py import status.py. If status.py ever
+    imported backup.py, checks.py would need pyogrio (GDAL) too."""
     imported = module_imports("status.py")
     assert "backup" not in imported
     assert "checks" not in imported
@@ -362,9 +356,9 @@ def test_status_imports_nothing_but_storage_and_the_standard_library():
 
 
 def test_both_jobs_take_the_shared_helpers_from_status():
-    """Not duplicated any more. The helpers are load-bearing in both files -
-    utc_stamp writes the status key that backup.parse_status_key reads back,
-    and schema_fingerprint is written by one job and compared by the other."""
+    """One copy, used by both jobs: utc_stamp writes the status key that
+    backup.parse_status_key reads back, and schema_fingerprint is written by
+    one job and compared by the other."""
     shared = {
         "safe_reason", "resolve_code_version", "utc_now", "utc_stamp",
         "local_date_stamp", "schema_fingerprint",
@@ -405,8 +399,7 @@ def test_the_broken_rules_are_names_only_sorted_and_deduplicated():
 
 
 def test_a_run_with_no_metrics_reports_no_broken_rules():
-    """A SYSTEM_FAIL returns before the measurements are collected, and a
-    backup result has no metrics at all. Both read as nothing broken, which
-    for a run that reached no verdict is the honest answer."""
+    """A SYSTEM_FAIL stops before the measurements are collected, and a
+    backup result has no metrics at all. Both give an empty list."""
     assert status.broken_rules(backup_result()) == []
     assert status.build_status(status.CHECKS_JOB, check_result(), AFTERNOON)["rules"] == []

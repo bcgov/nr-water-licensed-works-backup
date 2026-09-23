@@ -1,22 +1,21 @@
 """Entry point for the scheduled backup job.
 
     python run_backup.py
-    python run_backup.py --config spec/drill/config.drill.yml
+    python run_backup.py --config path/to/test_config.yml
 
-Reads a configuration file, runs one backup, prints what happened and exits 0
-on success or 1 on failure so that a workflow step fails visibly rather than
-going green on a failed run.
+Reads the configuration, runs one backup, logs the result, and exits 0 on
+success or 1 on failure, so that a failed run shows as a failed workflow step.
 
-The --config argument exists for the drills (DESIGN.md 7.8.3) and defaults to
-config.yml, which is what the scheduled workflow runs.
+--config defaults to config.yml, which is what the scheduled workflow uses.
+A different file can point the run at test copies of the layers and a
+separate storage prefix.
 
-The run is long: two exports, measured at 22.6 and 54.5 minutes, so an hour
-and a half of mostly waiting is a normal run rather than a hung one.
+A run is long. Most of it is spent waiting for the two exports, which have
+taken between 20 and 55 minutes each. That is normal, not a hung run.
 
-Whatever the outcome, the run ends by writing a status object under status/
-for the Jenkins notifier to find. That is what makes silence meaningful: the
-staleness rule in DESIGN.md 8.2 treats an expected slot with nothing new
-under status/ as a stopped pipeline.
+Every run ends by writing a status object under status/, pass or fail. The
+Jenkins notification job reads it. If an expected run leaves no status
+object, the notification job reports that the job did not run.
 """
 
 import argparse
@@ -43,9 +42,9 @@ def parse_arguments(argv):
     parser.add_argument(
         "--config", default=DEFAULT_CONFIG_PATH,
         help=(
-            "Path to the configuration file (default: config.yml). The "
-            "drills point this at a test configuration naming the test "
-            "items and a separate storage prefix. DESIGN.md 7.8.3."
+            "Path to the configuration file (default: config.yml). Use a "
+            "separate file, with its own storage prefix, to run against "
+            "test copies of the layers."
         ),
     )
     return parser.parse_args(argv)
@@ -57,8 +56,8 @@ def main(argv=None):
         level=config.get("logging", {}).get("level", "INFO"),
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
-    # The arcgis package narrates its own portal calls at INFO, which buries
-    # the account of the run.
+    # The arcgis package logs every portal call at INFO, which hides this
+    # job's own log lines.
     logging.getLogger("arcgis").setLevel(logging.WARNING)
 
     result = backup.run_backup(config)
@@ -68,19 +67,16 @@ def main(argv=None):
     for line in result.details:
         logger.info("  %s", line)
 
-    # The result is logged first, so a storage failure here cannot bury the
-    # verdict it was reporting.
+    # The result is logged first, so it is not lost if the status write fails.
     status_written = True
     try:
         store = storage.connect_to_storage(config)
         status.write_status(store, config, status.BACKUP_JOB, result)
     except Exception as exc:
-        # If the run failed because object storage was unreachable then this
-        # fails too and no status object appears. That is the designed
-        # behaviour rather than a gap - the notifier's staleness rule turns
-        # the silence into an alert of its own - but it is not swallowed: the
-        # step goes red so that a run nobody will hear about is visibly
-        # failed rather than green.
+        # If object storage is unreachable, this write fails too and no status
+        # object is written. The notification job then reports the run as
+        # missing. The step is also marked as failed, so the problem shows in
+        # GitHub Actions.
         status_written = False
         logger.error(
             "Could not write the status object, so the notification job will "

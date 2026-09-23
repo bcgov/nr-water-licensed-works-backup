@@ -2,15 +2,12 @@
 
     python -m pytest tests -q
 
-Two questions decide what survives a year: which rotating set is copied into
-the monthly archive, and when old sets stop being deleted. Both are answered
-from a check outcome, and both had no test of their own until 2026-08-19 -
-they were exercised only in passing, by a contract test in test_notify.py.
+Two decisions depend on the daily check result: which rotating set is copied
+into the monthly archive, and when deleting old sets is paused.
 
 The bucket is a hand-written stand-in holding a dict of keys, so nothing here
-touches the network. Deleting refuses outright: neither function under test
-has any business deleting, and the bucket they run against in production holds
-every backup this project has.
+touches the network. Its delete raises an error, because neither function
+being tested should ever delete anything.
 """
 
 import json
@@ -31,11 +28,8 @@ PREFIX = "authorizations/backups/water_licensed_works/"
 
 
 def load_real_config():
-    """The config.yml the backup job will actually read.
-
-    A fixture would let these pass while promotion.promote_on said something
-    else, which is the one thing they exist to prove.
-    """
+    """The real config.yml, so these tests fail if promotion.promote_on is
+    changed."""
     with open(ROOT / "config.yml", encoding="utf-8") as handle:
         return yaml.safe_load(handle)
 
@@ -114,11 +108,10 @@ def promoted_into(copied):
 # ---------------------------------------------------------------------------
 # What blocks the monthly archive, and what only gets reported
 #
-# The rule the client asked for on 2026-08-19: only a verdict that the data is
-# actually wrong should cost the month its archive copy. A less serious issue
-# may go unfixed for weeks - nobody is scheduled to correct a stray null - and
-# a fortnight of refused promotions is a worse outcome than archiving a set
-# that warned.
+# Only a verdict that the data is actually wrong (DATA_FAIL) should stop a
+# month getting its archive copy. A less serious issue may go unfixed for
+# weeks, and refusing promotion all that time would be worse than archiving a
+# set that had a WARN.
 # ---------------------------------------------------------------------------
 
 def test_a_passing_check_is_promoted():

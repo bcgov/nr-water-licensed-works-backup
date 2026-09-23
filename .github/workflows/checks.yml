@@ -1,47 +1,43 @@
 # Daily integrity checks on the WATER_LICENSED_WORKS hosted feature layers.
 #
-# Collects the metrics in DESIGN.md 7.2 from live queries, compares them
-# against the history, writes metrics/<date>.json and a status object under
-# status/. Read-only against the production layers: it authenticates, reads
-# layer definitions and issues count, extent, statistic and envelope queries,
-# and never edits a feature.
+# Measures both layers with live queries, compares the results with earlier
+# runs, and writes metrics/<date>.json and a status object under status/.
+# Read-only against the production layers: it signs in, reads layer
+# definitions and runs count, extent, statistic and envelope queries. It never
+# edits a feature.
 #
-# The notification job on the GIS server polls status/ hourly and sends the
-# mail. This workflow does not email anybody.
+# This workflow does not send email. The Jenkins notification job reads the
+# status object this run writes and sends any alerts.
 
 name: Checks
 
 on:
   schedule:
-    # 02:00 UTC daily = 19:00 the previous evening in Vancouver during PDT,
-    # 18:00 during PST. Actions cron has no timezone, so the hour drifts by
-    # one across daylight saving; both land after the day's editing and
-    # before the nightly staging push, which is what DESIGN.md 9 asks for.
+    # 02:00 UTC daily = 19:00 the previous evening in Vancouver during
+    # daylight time (PDT), 18:00 in winter (PST). GitHub schedules have no
+    # timezone, so the local time moves by an hour with daylight saving.
+    # Either way it runs after the day's editing and before the nightly push
+    # to the staging database.
     #
-    # Note that this fires on the UTC day AFTER the local day it is checking.
-    # checks.py stamps the metrics file with the local date via
-    # status.local_date_stamp, which is what keeps that straight, and is why
-    # nothing here passes a date in.
+    # This runs on the UTC day AFTER the local day it checks. checks.py
+    # names the metrics file with the local date (status.local_date_stamp),
+    # so no date is passed in here.
     #
-    # It also runs two hours before the backup slot, so that a backup can
-    # find the same local day's check and promote against it. Moving either
-    # cron without the other breaks monthly promotion. A run is about six
-    # minutes, so two hours absorbs an Actions cron delay many times over.
+    # Runs two hours before the backup, so the backup can find that day's
+    # check result for monthly promotion. If you move one schedule without
+    # the other, monthly promotion stops.
     - cron: "0 2 * * *"
 
-  # The only other trigger. Never pull_request_target: on a public repository
-  # that one DOES pass secrets to a pull request from a fork, and it is the
-  # standard route for exfiltrating them.
+  # Manual runs. Never add pull_request_target: on a public repository it
+  # gives secrets to pull requests from forks.
   workflow_dispatch:
 
-# Set explicitly rather than inheriting the organisation default. This job
-# reads the repository and writes to object storage; it needs nothing else,
-# and in particular no write access to the repository itself.
+# Read access to the repository only. The job writes to object storage, not
+# to the repository.
 permissions:
   contents: read
 
-# One check run at a time. Two would issue 2,040 grid queries each against
-# the same service and race to write the same metrics/<date>.json.
+# One check run at a time, so two runs never write the same metrics file.
 concurrency:
   group: checks
   cancel-in-progress: false
@@ -49,9 +45,8 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    # A run is about six minutes, nearly all of it the 1,020 spatial grid
-    # queries per layer. The margin is for AGOL being slow rather than for
-    # more work.
+    # A run takes about six minutes, mostly the 1,020 grid queries per layer.
+    # The extra time allows for ArcGIS Online being slow.
     timeout-minutes: 45
 
     steps:
@@ -60,8 +55,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          # arcgis pulls in roughly 70 packages, so an uncached install is
-          # several minutes of the run.
+          # arcgis installs about 70 packages, so caching saves several
+          # minutes.
           cache: pip
 
       - name: Install dependencies
@@ -74,16 +69,12 @@ jobs:
           S3_NRS_ENDPOINT: ${{ secrets.S3_NRS_ENDPOINT }}
           S3_GSS_GEODRIVE_KEY_ID: ${{ secrets.S3_GSS_GEODRIVE_KEY_ID }}
           S3_GSS_GEODRIVE_SECRET_KEY: ${{ secrets.S3_GSS_GEODRIVE_SECRET_KEY }}
-        # No shell tracing anywhere in this file. Logs on a public repository
-        # are world readable, and GitHub masks a secret only on an exact
-        # string match - it will not catch one that has been URL-encoded,
-        # split across lines, or embedded in a URL inside a traceback. The
-        # code reports failures through status.safe_reason for the same
-        # reason; preflight.py is the tool for getting at detail, run from a
-        # machine where the output is private.
+        # Never turn on command echoing (set -x) in this file. Logs on a
+        # public repository can be read by anyone, and GitHub only hides a
+        # secret when it appears exactly as stored. For the same reason the
+        # code logs errors through status.safe_reason. To see full error
+        # details, run preflight.py on your own machine.
         #
-        # The exit code is not a copy of the status. PASS, BASELINE and WARN
-        # exit 0 - a WARN is below the action threshold by definition, and a
-        # workflow that goes red on one teaches everybody to ignore red.
-        # DATA_FAIL, SYSTEM_FAIL and a failed status write exit 1.
+        # PASS, BASELINE and WARN exit 0. DATA_FAIL, SYSTEM_FAIL and a failed
+        # status write exit 1. See run_checks.py for why.
         run: python run_checks.py

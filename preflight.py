@@ -1,27 +1,27 @@
 """Preflight checks for the Water Licensed Works backup pipeline.
 
-Answers one question: is this environment able to run the pipeline, and do
-the facts the design depends on still hold?
+Answers one question: can this environment run the pipeline, and are the
+facts about the layers that the code relies on still true?
 
-Run it by hand - after a credential rotation, after an AGOL upgrade, when a
-new maintainer sets up their environment, and as the first step in
-diagnosing a SYSTEM_FAIL:
+Run it by hand: after changing credentials, after an ArcGIS Online upgrade,
+when a new maintainer sets up their machine, and as the first step when
+looking into a SYSTEM_FAIL.
 
     python preflight.py
-    python preflight.py --config spec/drill/config.drill.yml
+    python preflight.py --config path/to/test_config.yml
 
-Read-only against AGOL. It authenticates, reads layer definitions and runs
-count and extent queries. It does not export, and it writes nothing to AGOL
-at all - not even a temporary export item. In object storage it writes and
-deletes one small test object under this project's own prefix, because that
-is the only way to prove the credentials can actually write.
+Read-only in ArcGIS Online. It signs in, reads layer definitions and runs
+count and extent queries. It does not export, and creates nothing in
+ArcGIS Online. In object storage it writes and then deletes one small test
+file under this project's prefix, which is the only way to prove the
+credentials can write.
 
 Needs config.yml and the five environment variables in REQUIRED_ENV.
-Exits 0 if every required check passed, 1 if any of them failed.
+Exits 0 if every required check passed, 1 if any failed.
 
-Nothing here prints a secret, and nothing prints the AGOL username - this
-repository is public and may run in a workflow whose logs are world
-readable. Presence and outcomes only.
+It never prints a secret or the ArcGIS Online username, only whether each
+setting is present and what each check found. It is still best run on your
+own machine, because error details can be more revealing there.
 """
 
 import argparse
@@ -49,10 +49,9 @@ REQUIRED_ENV = [
     "AGO_PASSWORD_WINS",
 ]
 
-# The facts DESIGN.md section 3 asserts about the sources. They live here
-# rather than in config.yml because they are assertions this tool exists to
-# re-verify, not settings anyone should be tuning. If one of them comes back
-# wrong, DESIGN.md is wrong: report it and stop, do not code around it.
+# What the two layers are expected to look like. These are facts to check,
+# not settings, so they are here rather than in config.yml. If one of them no
+# longer matches, find out why before changing code to fit.
 EXPECTED_LAYER_FACTS = {
     "lines": {
         "geometry_type": "esriGeometryPolyline",
@@ -71,34 +70,30 @@ EXPECTED_LAYER_FACTS = {
 
 EXPECTED_WKID = 3005
 
-# The grid envelope in config.yml doubles as a generous outline of British
-# Columbia, so the same bounds answer "is anything wildly outside the
-# province" - which is how the two known bad point records (DESIGN.md
-# section 4) show up. Reading it from config rather than repeating it here
-# keeps preflight and checks.py agreeing by construction.
+# The spatial grid rectangle in config.yml (checks.spatial_grid) is also used
+# here as a generous outline of British Columbia, to find features far
+# outside the province. Reading it from config.yml keeps preflight and
+# checks.py using the same bounds.
 
-# A full pass at the configured 50 km is 1,020 queries per layer. Preflight
-# is verifying that the mechanism works, not the production cell size, so it
-# uses a deliberately coarse cell - 72 cells, about 13 seconds a layer.
+# A full grid at 50 km is 1,020 queries per layer. Preflight only needs to
+# confirm that the grid queries work, so it uses larger cells: 72 cells,
+# about 13 seconds per layer.
 PREFLIGHT_CELL_SIZE_METRES = 200000
 
-# DESIGN.md section 4. Read only - the data owner is correcting these, and
-# GeoBC does not touch them. Delete this constant and the check that uses it
-# once section 4 is closed.
+# Two point records known to be outside BC, waiting for the data owner's team
+# to correct them. Only read here, never edited. Once they are corrected (the
+# report shows "now fall inside BC" or "no longer present"), this constant
+# and check_known_bad_records can be removed.
 KNOWN_BAD_POINT_OBJECTIDS = [150984, 150985]
 
-# These layers are edited through QuickWins while preflight is running, and
-# a count and the two partition counts below it are three separate queries
-# with no snapshot between them. A feature or two of disagreement is a
-# concurrent edit; a large disagreement means the geometry filter is
-# malformed and no number from it can be trusted.
+# The layers can be edited while preflight runs, and each count is a separate
+# query. A difference of a feature or two is an edit in progress; a larger
+# difference means the geometry filter is wrong. Same value as in checks.py.
 LIVE_EDIT_TOLERANCE = 5
 
-# How a feature with no geometry is found. Same clause and same reasoning as
-# checks.NULL_GEOMETRY_WHERE, repeated rather than imported because preflight
-# answers "can this environment run the pipeline" and must not depend on the
-# pipeline it is checking. Measured on both services 2026-09-08: IS NULL plus
-# IS NOT NULL comes back to the live feature count exactly on each.
+# Finds features with no geometry. Same as checks.NULL_GEOMETRY_WHERE, copied
+# rather than imported so that preflight does not depend on the pipeline code
+# it is checking.
 NULL_GEOMETRY_WHERE = "Shape IS NULL"
 
 logger = logging.getLogger("preflight")
@@ -109,8 +104,8 @@ class Result:
     """One line of the preflight report.
 
     status is OK (as expected), INFO (a measurement, nothing to pass or
-    fail), WARN (differs from DESIGN.md but does not stop the pipeline) or
-    FAIL (the pipeline cannot be trusted until this is resolved).
+    fail), WARN (not as expected, but the pipeline can still run) or FAIL
+    (the pipeline cannot be trusted until this is fixed).
     """
 
     name: str
@@ -125,12 +120,13 @@ def load_config(path):
 
 
 def count_in_envelope(layer, bounds, wkid, spatial_rel="esriSpatialRelIntersects"):
-    """Count the features touching a rectangle. One definition, used by every
-    envelope query here, because the filter shape is the easy thing to get
-    wrong: the geometry has to be a JSON *string* inside the filter, and the
-    server has to be told the rectangle's spatial reference with inSR. Get
-    either wrong and the query returns a plausible number rather than an
-    error, which is the failure this whole project is most wary of.
+    """Count the features touching a rectangle.
+
+    Every envelope query here goes through this one function, because the
+    filter is easy to get wrong: the geometry must be a JSON *string* inside
+    the filter, and inSR must give the rectangle's spatial reference. If
+    either is wrong, the query returns a believable but wrong number instead
+    of an error.
     """
     envelope = {
         "xmin": bounds["xmin"], "ymin": bounds["ymin"],
@@ -184,8 +180,8 @@ def check_export_rights(gis, item, layer_key):
     """
     results = []
 
-    # item.owner and the username are both withheld from the log on purpose;
-    # the comparison is what matters and this may run in a public workflow.
+    # Neither item.owner nor the username is printed; only whether they
+    # match.
     is_owner = item.owner == gis.users.me.username
     capabilities = str(item.layers[0].properties.get("capabilities", ""))
     can_extract = "Extract" in capabilities
@@ -229,34 +225,33 @@ def check_export_rights(gis, item, layer_key):
 
 
 def check_layer_facts(item, layer_key):
-    """Re-verify the layer definition facts the design is built on."""
+    """Check the layer definition against what the code expects."""
     results = []
     layer = item.layers[0]
     properties = layer.properties
     expected = EXPECTED_LAYER_FACTS[layer_key]
 
-    # The entire restore path in DESIGN.md 11.1 is delete_features then
-    # append, so this one is not optional.
+    # The restore tool deletes all features and then appends from the backup,
+    # so append must be available.
     if properties.get("supportsAppend"):
         results.append(Result(f"{layer_key} supportsAppend", "OK", "true"))
     else:
         results.append(Result(
             f"{layer_key} supportsAppend", "FAIL",
-            "append is unavailable, so the documented restore path cannot "
-            "work. DESIGN.md section 11.1 needs revisiting before any more "
-            "code is written.",
+            "append is unavailable, so restore/restore_layer.py cannot "
+            "restore this layer. The restore procedure needs to be revisited.",
         ))
 
-    # Expected false because sync is enabled. If it ever turns true the
-    # restore path gets simpler, which is worth knowing but breaks nothing.
+    # Expected to be false, because sync is enabled on the service. If it
+    # becomes true, nothing breaks, but it is worth knowing.
     if properties.get("supportsTruncate"):
         results.append(Result(
             f"{layer_key} supportsTruncate", "WARN",
-            "true, but DESIGN.md 11.1 says false and uses delete_features. "
-            "Sync may have been disabled on the service.",
+            "true, but it is expected to be false because sync is enabled. "
+            "Sync may have been turned off on the service.",
         ))
     else:
-        results.append(Result(f"{layer_key} supportsTruncate", "OK", "false, as designed"))
+        results.append(Result(f"{layer_key} supportsTruncate", "OK", "false, as expected"))
 
     if properties.get("supportsRollbackOnFailureParameter"):
         results.append(Result(f"{layer_key} rollback on failure", "OK", "supported"))
@@ -266,8 +261,8 @@ def check_layer_facts(item, layer_key):
             "not supported; a partially applied restore could not be rolled back.",
         ))
 
-    # syncEnabled is a service-level property, not a layer-level one - the
-    # layer JSON does not carry it at all.
+    # syncEnabled is set on the service, not on the layer, so it is read
+    # from the service definition.
     service = FeatureLayerCollection.fromitem(item).properties
     results.append(Result(
         f"{layer_key} syncEnabled", "INFO",
@@ -338,22 +333,26 @@ def check_layer_facts(item, layer_key):
             "in config.yml is in BC Albers metres.",
         ))
 
-    # No editFieldsInfo means editor tracking is off, so there are no
-    # last_edited_user / last_edited_date fields to check against.
+    # No editFieldsInfo means editor tracking is off, so the layer has no
+    # last_edited_user / last_edited_date fields.
     editor_tracking_on = properties.get("editFieldsInfo") is not None
     results.append(Result(
         f"{layer_key} editor tracking", "INFO",
-        "ON - the edits-per-user check in DESIGN.md 7.2 is now possible"
-        if editor_tracking_on else "off, as DESIGN.md records",
+        "ON - a check on who edited what could now be added"
+        if editor_tracking_on else "off",
     ))
 
+    # This setting only controls whether new features may be saved without a
+    # shape. Features with no geometry can still exist either way; they are
+    # counted separately in check_live_counts_and_extent.
     if properties.get("enableNullGeometry"):
         results.append(Result(
-            f"{layer_key} null geometry", "WARN",
-            "enabled, so null geometry checks would now be worth adding.",
+            f"{layer_key} enableNullGeometry", "WARN",
+            "true, so new features may now be saved with no shape. The check "
+            "job reports any it finds.",
         ))
     else:
-        results.append(Result(f"{layer_key} null geometry", "OK", "disabled, as designed"))
+        results.append(Result(f"{layer_key} enableNullGeometry", "OK", "false, as expected"))
 
     last_edit = properties.get("editingInfo", {}).get("lastEditDate")
     if last_edit:
@@ -366,7 +365,8 @@ def check_layer_facts(item, layer_key):
 
 
 def check_live_counts_and_extent(item, layer_key, grid):
-    """Live queries only. Cached count and extent are declared estimates."""
+    """Live counts, extent, features with no geometry, and features outside
+    BC. Live queries only: the cached count and extent are estimates."""
     results = []
     layer = item.layers[0]
 
@@ -385,12 +385,9 @@ def check_live_counts_and_extent(item, layer_key, grid):
         layer, grid, grid["wkid"], spatial_rel="esriSpatialRelDisjoint"
     )
 
-    # Measured separately because a feature with no geometry is counted by
-    # the layer and matched by neither spatial predicate, so it looks exactly
-    # like a filter that has lost a feature. This is where the three lines
-    # features of DESIGN.md 4.2 were found, from a one-feature discrepancy
-    # that had been reported below as "editing in progress" since the first
-    # run - which is why it is now asked directly rather than inferred.
+    # Counted separately, because a feature with no geometry is in the layer
+    # total but is neither inside nor outside any rectangle. Without this it
+    # would look like the geometry filter had lost a feature.
     null_geometry = layer.query(where=NULL_GEOMETRY_WHERE, return_count_only=True)
     if null_geometry:
         named = layer._con.post(f"{layer.url}/query", {
@@ -401,20 +398,18 @@ def check_live_counts_and_extent(item, layer_key, grid):
             f"{layer_key} features with no geometry", "WARN",
             f"{null_geometry:,} feature(s) have no geometry at all - OBJECTID "
             f"{', '.join(str(object_id) for object_id in sorted(named)[:10])}. "
-            "No spatial check can see them. DESIGN.md section 4.2.",
+            "They do not appear on any map. The check job reports them too.",
         ))
     else:
         results.append(Result(
             f"{layer_key} features with no geometry", "OK", "none",
         ))
 
-    # Known-answer guard. During design a malformed geometry filter returned
-    # 52,986 of 53,986 features - a plausible number that was simply wrong.
-    # Intersects and disjoint must partition the layer, so their sum has to
-    # come back to the features that HAVE a geometry, give or take a
-    # concurrent edit. Subtracting the count above rather than letting the
-    # tolerance absorb it is what keeps this able to fail on the malformed
-    # filter it was written for. DESIGN.md 7.6.2.
+    # Sanity check. A broken geometry filter can return a believable but
+    # wrong number (it once returned 52,986 of 53,986 features). Every
+    # feature with a geometry is either inside or outside the rectangle, so
+    # the two counts must add up to the features that have a geometry, give
+    # or take an edit made during the run.
     features_with_geometry = feature_count - null_geometry
     drift = abs((inside + outside) - features_with_geometry)
     if drift > LIVE_EDIT_TOLERANCE:
@@ -440,19 +435,19 @@ def check_live_counts_and_extent(item, layer_key, grid):
     else:
         results.append(Result(
             f"{layer_key} features outside BC", "WARN",
-            f"{outside:,} feature(s) fall outside the BC envelope, so the "
-            "extent metric is polluted and extent-based baselining should "
-            "wait. DESIGN.md section 4.",
+            f"{outside:,} feature(s) fall outside the BC envelope. They make "
+            "the layer's extent much larger than BC, and the check job "
+            "reports them as features outside British Columbia.",
         ))
 
     return results
 
 
 def check_known_bad_records(item, layer_key, grid):
-    """DESIGN.md section 4: are the two bad point records corrected yet?
+    """Have the two known bad point records been corrected yet?
 
-    Baseline collection is not supposed to start until they are. Read-only -
-    GeoBC does not edit this data. Remove once section 4 is closed.
+    Only reads them; GeoBC does not edit this data. Remove this check once
+    they are corrected.
     """
     if layer_key != "points":
         return []
@@ -477,8 +472,8 @@ def check_known_bad_records(item, layer_key, grid):
     if still_outside:
         return [Result(
             "points known bad records", "WARN",
-            f"OBJECTIDs {still_outside} are still outside BC. DESIGN.md 13 "
-            "says baseline collection starts after they are corrected.",
+            f"OBJECTIDs {still_outside} are still outside BC and waiting to "
+            "be corrected by the data owner's team.",
         )]
     return [Result(
         "points known bad records", "OK",
@@ -487,24 +482,18 @@ def check_known_bad_records(item, layer_key, grid):
 
 
 def check_spatial_grid(item, layer_key, grid):
-    """Does the fixed-grid spatial bin check in DESIGN.md 7.2.2 still work?
+    """Do the spatial grid queries used by the check job still work?
 
-    Geohash binning, which this check was originally designed around, does
-    not exist on these services - see DESIGN.md 7.2.1. The grid is ours
-    instead: a lattice of envelopes over BC, one count query per cell.
+    The grid is a set of rectangles over BC, with one count query per cell.
+    This uses larger cells than the check job (see
+    PREFLIGHT_CELL_SIZE_METRES), because it only needs to confirm that the
+    queries work.
 
-    Run at a coarse cell size. What is being verified is that the mechanism
-    works and the filter is well formed, neither of which depends on how
-    finely the grid is cut, and a full pass at the configured size is 1,020
-    queries per layer.
-
-    The guard is the reason this check earns its place. The cells tile the
-    grid envelope exactly, so their counts have to add back up to a single
-    count taken over the whole envelope. Points land on it exactly. A
-    polyline crossing a cell boundary is counted in both cells, so lines come
-    in slightly over - 0.51% at 50 km cells when this was measured. Anything
-    outside that is a malformed filter returning numbers that look fine and
-    are not.
+    The cells cover the grid rectangle exactly, so their counts must add up
+    to one count over the whole rectangle. For points they match exactly. A
+    line that crosses a cell edge is counted in both cells, so lines come out
+    slightly higher (about 0.5% at 50 km). Anything beyond the allowed
+    tolerance means the geometry filter is wrong.
     """
     results = []
     layer = item.layers[0]
@@ -574,13 +563,13 @@ def check_spatial_grid(item, layer_key, grid):
 
 def check_object_storage(config):
     """Prove the credentials can write under the project prefix, and report
-    whether the bucket versioning named in DESIGN.md 6.6 is actually on."""
+    whether bucket versioning is on."""
     results = []
     bucket = config["storage"]["bucket"]
     prefix = config["storage"]["prefix"]
 
-    # endpoint_url is mandatory: this is NRS object storage, not AWS, and
-    # boto3 will quietly try to reach AWS without it.
+    # endpoint_url must be passed: this is NRS object storage, not AWS, and
+    # without it boto3 tries to reach AWS.
     client = boto3.client(
         "s3",
         endpoint_url=os.getenv("S3_NRS_ENDPOINT"),
@@ -595,20 +584,19 @@ def check_object_storage(config):
         results.append(Result(
             "bucket versioning", "WARN",
             f"could not be read ({exc.response['Error'].get('Code')}). "
-            "DESIGN.md 6.6 relies on it as the mitigation for the single "
-            "full-access key pair.",
+            "Versioning is what makes a deleted backup recoverable.",
         ))
     if versioning == "Enabled":
         results.append(Result("bucket versioning", "OK", "Enabled"))
     elif versioning is not None:
         results.append(Result(
             "bucket versioning", "WARN",
-            f"{versioning}. DESIGN.md 6.6 names versioning as the only "
-            "mitigation for one key pair with delete rights.",
+            f"{versioning}. Without versioning, a deleted backup cannot be "
+            "recovered.",
         ))
 
-    # Versioning only protects a deletion for as long as the noncurrent
-    # versions survive, so the lifecycle rule bounds the mitigation.
+    # Versioning only helps for as long as old versions are kept, which the
+    # bucket's lifecycle rule decides.
     try:
         rules = client.get_bucket_lifecycle_configuration(Bucket=bucket).get("Rules", [])
         expiry_days = [
@@ -679,9 +667,8 @@ def parse_arguments(argv):
     parser.add_argument(
         "--config", default=DEFAULT_CONFIG_PATH,
         help=(
-            "Path to the configuration file (default: config.yml). Point "
-            "it at the drill configuration to capture the state of the "
-            "test copies before and after damage. DESIGN.md 7.8.2."
+            "Path to the configuration file (default: config.yml). Use a "
+            "separate file to check test copies of the layers."
         ),
     )
     return parser.parse_args(argv)
@@ -692,8 +679,8 @@ def main(argv=None):
     logging.basicConfig(
         level=config.get("logging", {}).get("level", "INFO"), format="%(message)s"
     )
-    # The arcgis package narrates its own portal calls at INFO, which buries
-    # the report this tool exists to print.
+    # The arcgis package logs every portal call at INFO, which would hide the
+    # report.
     logging.getLogger("arcgis").setLevel(logging.WARNING)
 
     results = check_environment_variables()
@@ -705,8 +692,8 @@ def main(argv=None):
         gis = connect_to_agol(config)
         results.append(Result("AGOL authentication", "OK", config["agol"]["url"]))
     except Exception as exc:
-        # Deliberately no exception message and no username: this repository
-        # is public and the text of an auth failure can echo credentials.
+        # No exception message and no username: the text of a sign-in error
+        # can include credentials.
         results.append(Result(
             "AGOL authentication", "FAIL",
             f"could not sign in ({type(exc).__name__}). Check AGO_USERNAME_WINS "

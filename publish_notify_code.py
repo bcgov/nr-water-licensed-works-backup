@@ -9,16 +9,15 @@ uploads exactly two of them plus a manifest:
     code/config.yml    the routing table, schedule and grace periods
     code/manifest.json the commit they came from, and a SHA-256 of each
 
-It exists because the Jenkins agents that run the notification job cannot
-reach github.com, and can reach object storage. So the bucket carries the code
-to them: Actions publishes on every push, the Jenkins job downloads at the
-start of every build, and neither end has to remember to copy anything. The
-alternative was a clone on a network share that somebody refreshes by hand,
-which goes stale silently - and a notifier running last month's routing table
-is exactly the kind of fault nothing else would report.
+This is needed because the Jenkins agents that run the notification job
+cannot reach github.com, but can reach object storage. GitHub Actions
+publishes the files on every push, and the Jenkins job downloads them at the
+start of every build, so nobody has to copy files by hand. A hand-copied
+version could fall out of date without anyone noticing, and the notification
+job would keep running old routing rules.
 
-This writes only under the code/ prefix. It touches no backup, no metrics file
-and no status object, and it never reads or writes ArcGIS Online.
+This writes only under the code/ prefix. It does not touch backups, metrics
+files or status objects, and it does not connect to ArcGIS Online.
 
 Needs config.yml and the object storage credentials.
 """
@@ -39,9 +38,9 @@ CONFIG_PATH = "config.yml"
 
 MANIFEST_NAME = "manifest.json"
 
-# Local path -> the name it is published under. The Jenkins job's bootstrap
-# reverses this mapping, so the two are one contract written in two places and
-# tests/test_notify.py asserts they still agree.
+# Local path -> the name it is published under. The fetch step in
+# jenkins/Jenkinsfile has the reverse mapping (WANTED). If you change one,
+# change the other; tests/test_notify.py checks that they still match.
 PUBLISHED_FILES = {
     "jenkins/notify.py": "notify.py",
     "config.yml": "config.yml",
@@ -57,12 +56,12 @@ def load_config(path):
 
 
 def sha256_of(path):
-    """The checksum recorded in the manifest and verified on download.
+    """The checksum recorded in the manifest and checked after download.
 
-    A truncated notify.py would fail on import and be obvious. A truncated
-    config.yml is the dangerous one: it can still parse as valid YAML with
-    whole sections missing, which would leave the notifier routing alerts by a
-    table that is no longer complete. Worth the six lines.
+    A cut-off notify.py would fail on import, which is easy to spot. A cut-off
+    config.yml can still be valid YAML with whole sections missing, and the
+    notification job would then route alerts from an incomplete table. The
+    checksum catches both.
     """
     digest = hashlib.sha256()
     with open(path, "rb") as handle:

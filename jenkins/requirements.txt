@@ -1,56 +1,44 @@
-# Dependencies for the notification job, and for nothing else.
+# Dependencies for the notification job (jenkins/notify.py), and nothing else.
 #
-# This file exists so that arcgis is never installed on the GIS server. The
-# whole argument for the hybrid design (DESIGN.md 8.1) is that the notify job
-# needs none of the pipeline's machinery - no arcgis, no arcpy, no GDAL - and
-# jenkins/notify.py shares no imports with the rest of the repository so that
-# this list can stay this short.
+# This file is separate from the main requirements.txt so that arcgis, arcpy
+# and GDAL are never needed on the Jenkins server. notify.py only reads status
+# objects and sends email, and it imports nothing else from this repository,
+# so this list can stay short.
 #
-# THIS FILE IS A REQUIREMENT, NOT AN INSTRUCTION. Nothing installs it.
+# NOTHING INSTALLS THIS FILE. It records what the Python environment on the
+# Jenkins server must already provide.
 #
-# On the GIS server the job runs in a clone of the ArcGIS Pro conda environment
-# which sits on a shared drive, is used by hundreds of people, and belongs to
-# IT. Nothing in this repository may install into it - a pip install from a
-# scheduled job would be an unreviewed hourly change to everybody's Python.
-# New packages there go through a request to IT.
+# On that server the job uses a shared Python environment (a clone of the
+# ArcGIS Pro conda environment) that is managed by IT and used by other
+# people. Nothing in this repository may install into it. New packages there
+# go through a request to IT.
 #
-# So the Jenkinsfile CHECKS instead: its first stage imports these and
-# constructs a ZoneInfo, and fails the build with an explanation if it cannot.
-# This file is the record of what that environment has to be able to provide.
+# Instead, the first stage of jenkins/Jenkinsfile checks that these packages
+# can be imported, and fails the build with an explanation if they cannot.
 #
-# If one is missing and cannot be added, the way round it also leaves the
-# shared environment alone:
+# If a package is missing and cannot be added to that environment, install it
+# into a folder this job's account owns, without touching the shared one:
 #
 #     pip install --target D:\jenkins\python-libs PyYAML tzdata
 #
-# then set PYTHONPATH to that directory as a Jenkins global environment
-# variable. Python finds it, the shared drive is untouched, and notify.py needs
-# no change.
+# then add PYTHONPATH, pointing at that folder, to the environment block in
+# jenkins/Jenkinsfile. notify.py itself needs no change.
 #
-# Versions are the combination known to work, not a floor or a ceiling. If the
-# conda environment carries a different version of one of these, that is fine -
-# do not try to force it to match, and do not pin against it.
+# The versions below are a combination known to work, not a minimum or a
+# maximum. If the environment has a different version, that is fine - do not
+# try to force it to match.
 
 # Reads the status objects from object storage. Pure Python.
 boto3==1.43.71
 
-# Reads config.yml, which is the single source of truth for the routing
-# table, the schedule and the grace periods.
-#
-# The stricter reading of the constraint was "boto3 and standard library
-# only", and PyYAML is not standard library. The purpose of that constraint is
-# that this server never has arcgis or arcpy installed, not that the list is
-# literally one package: PyYAML is small, pure Python, and installs from a
-# wheel with no build step. The alternative was generating a JSON copy of the
-# routing table for this job to read, which keeps the list at one package and
-# creates a second copy of the routing that can drift from the first. Two
-# sources of truth for who gets told about a DATA_FAIL is the worse outcome.
-# Decided 2026-08-18, recorded at DESIGN.md 9.1.
+# Reads config.yml, which holds the routing table, the schedule and the grace
+# periods. The notification job reads the same config.yml as everything else,
+# so there is only one copy of those settings to keep up to date. PyYAML is
+# small and pure Python.
 PyYAML==6.0.3
 
-# The timezone database. Windows ships no system tz database, so
-# ZoneInfo('America/Vancouver') raises ZoneInfoNotFoundError without this -
-# and the expected-slot arithmetic that keeps the Friday-to-Monday backup gap
-# from false-alarming every weekend is entirely timezone conversion. Data
-# only, no code.
+# The timezone database. Windows has none built in, so without this
+# ZoneInfo('America/Vancouver') fails - and the notification job's schedule
+# arithmetic (is a run overdue?) depends on timezone conversion. Data only,
+# no code.
 tzdata==2026.3

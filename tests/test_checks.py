@@ -3,27 +3,20 @@
     python -m pytest tests -q
 
 Given this metrics dict and this threshold config, this status must come
-out. Hand-written dict fixtures rather than a mocking framework: the point
-is to be able to read the input and the expected answer side by side and
-agree with them without knowing anything about the test tooling.
+out. The fixtures are hand-written dicts rather than a mocking framework, so
+the input and the expected answer can be read side by side.
 
-These are not optional. During design a geometry filter query returned
-52,986 of 53,986 features - a plausible-looking number that was entirely
-wrong, caused by a malformed filter argument. Building checks.py turned up
-two more of the same shape against the live services: the arcgis wrapper
-silently dropping aggregateGeometries and returning an empty feature, and
-query(return_distinct_values=True) not applying the distinct at all and
-returning 6,717 rows for a field holding 29 values. A check that silently
-returns garbage is worse than no check, so every rule here has a test with a
-known expected result.
+A check that quietly returns a wrong answer is worse than no check. Queries
+against these services have returned believable but wrong numbers several
+times (for example a malformed geometry filter returned 52,986 of 53,986
+features, with no error), so every rule here has a test with a known answer.
 
-Most of what is under test is pure - dicts in, Violations out. The section at
-the foot of the file runs the whole of run_checks with every boundary replaced
-by a hand-written stand-in, because a validity finding is easiest to lose in
-the wiring rather than in a rule: collected and never put in the details, or
-in the details and never in the metrics file, and in both cases the job goes
-green and says nothing. Nothing here touches AGOL, object storage or the
-network either way.
+Most tests call the rule functions directly: dicts in, Violations out. Some
+sections further down run the whole of run_checks or collect_layer_metrics
+with ArcGIS Online and storage replaced by hand-written stand-ins, to check
+that results are passed through correctly (for example that a validity
+finding reaches both the details and the metrics file). Nothing here touches
+ArcGIS Online, object storage or the network.
 """
 
 import ast
@@ -58,8 +51,8 @@ REAL_CONFIG = load_real_config()
 # ---------------------------------------------------------------------------
 # Fixtures
 #
-# Deliberately small. Real counts from 2026-08-14 so the numbers are
-# recognisable, but the shapes are hand-built rather than captured.
+# Kept small. The counts are real ones, so the numbers look familiar, but
+# the structures are written by hand.
 # ---------------------------------------------------------------------------
 
 LINES_THRESHOLDS = {
@@ -121,8 +114,8 @@ GRID = {
 
 
 def test_grid_is_1020_cells_of_the_configured_size():
-    """The measured figure in DESIGN.md 7.2.2. If this changes, every stored
-    metrics file has been invalidated and the baseline restarts."""
+    """If this changes, every stored metrics file can no longer be compared
+    and the history starts again."""
     cells = checks.grid_cells(GRID)
     assert len(cells) == 1020
     assert len(cells) == 34 * 30
@@ -235,7 +228,7 @@ def test_the_comparison_is_named_in_the_message():
 # ---------------------------------------------------------------------------
 
 def test_zero_features_always_fails():
-    """DESIGN.md 7.5: always DATA_FAIL regardless of thresholds."""
+    """Always DATA_FAIL, whatever the thresholds say."""
     found = checks.check_zero_features("lines", metrics(feature_count=0), LINES_THRESHOLDS)
     assert len(found) == 1
     assert found[0].severity == "FAIL"
@@ -243,8 +236,8 @@ def test_zero_features_always_fails():
 
 
 def test_zero_features_fails_even_on_the_very_first_run():
-    """A first run has nothing to compare against, but an empty layer is still
-    an emergency - reporting BASELINE here would be the worst answer."""
+    """A first run has nothing to compare against, but an empty layer must
+    still be reported as DATA_FAIL, not BASELINE."""
     found = checks.evaluate_layer(
         "lines", metrics(feature_count=0), None, None, None, LINES_THRESHOLDS
     )
@@ -275,9 +268,8 @@ def test_busy_cell_emptying_fails():
 
 
 def test_sparse_cell_emptying_is_ignored():
-    """The min_features floor, which DESIGN.md 7.2.2 makes mandatory. The 5
-    features in 1550_600 are below the floor of 20, so somebody legitimately
-    deleting them is not an incident."""
+    """The min_features minimum. The 5 features in 1550_600 are below the
+    minimum of 20, so deleting them is not reported."""
     current = metrics(spatial_bins={"1450_600": 500, "1500_600": 40})
     assert checks.check_spatial_bins("lines", current, metrics(), LINES_THRESHOLDS) == []
 
@@ -320,7 +312,7 @@ def test_bin_alert_names_the_cells_but_does_not_list_hundreds():
 # ---------------------------------------------------------------------------
 
 def test_extent_drift_is_the_largest_corner_displacement():
-    """Fixed by DESIGN.md 7.2.2. Not area change, not diagonal change."""
+    """Not area change, not diagonal change."""
     current = {"xmin": 0.0, "ymin": 0.0, "xmax": 100.0, "ymax": 100.0}
     previous = {"xmin": 0.0, "ymin": 0.0, "xmax": 130.0, "ymax": 140.0}
     # Three corners are unmoved; the fourth moves 30 east and 40 north.
@@ -428,17 +420,14 @@ def test_a_falling_missing_rate_is_not_a_violation():
 
 
 def test_no_rule_fires_on_the_works_type_field():
-    """There is deliberately no distinct_values rule, and this test exists so
-    that re-adding one is a deliberate act rather than an oversight.
+    """There is no rule on the works-type codes yet (see the note in
+    collect_layer_metrics). If one is added, this test has to be changed on
+    purpose.
 
-    Measured 2026-08-14: lines uses 29 distinct FEATURE_CODE values against a
-    15-value domain and points 35 against 10, but the excess is only 263 and
-    192 features - 0.18% and 0.36% - spread across codes carried by a handful
-    of records each ('EA0610200' and 'EA6100200' are single mistyped records
-    of 'EA06100200'). A rule on domain membership fails every run forever; a
-    rule on a code appearing since the last check fires on the next typo, at a
-    severity that would pause pruning and block promotion. Both numbers are
-    recorded as measurements instead."""
+    Both layers already use more codes than their domain allows, mostly old
+    typos held by one or two records each (e.g. 'EA0610200' for
+    'EA06100200'). A rule on codes outside the domain would fail every day,
+    and a rule on a new code appearing would fail on the next typo."""
     backlog = {"EA06100200": 70766, "EA21400610": 71757, "EA0610200": 1, " ": 42}
     newcomer = dict(backlog, XX99999999=3)
 
@@ -463,19 +452,16 @@ def test_the_out_of_domain_backlog_is_still_measured():
 # ---------------------------------------------------------------------------
 # Validity findings - the one thing reported here that is not a comparison
 #
-# DESIGN.md 7.6.1. Every rule above asks "has this moved?", so the two point
-# records sitting 4,000 km outside BC were measured on every single run and
-# reported by nothing: they predate the first measurement, which makes their
-# drift zero and every change rule silent about them.
+# Every rule above asks "has this changed?". Two point records 4,000 km
+# outside BC never change, so no comparison rule would ever report them.
 #
-# A finding has to reach the details and must NOT reach the status, because
-# backup.promote_monthly promotes only a set whose paired check returned PASS
-# and these records have been uncorrected since before the project started.
+# A finding must reach the details and must NOT change the status. A
+# DATA_FAIL status blocks monthly promotion, and these records have been
+# waiting to be corrected since before this project started.
 # ---------------------------------------------------------------------------
 
-# The two records of DESIGN.md 4, verbatim. Identical coordinates roughly
-# 4,000 km outside BC, one data entry error duplicated across two rows, still
-# uncorrected as at 2026-08-19.
+# The two known point records outside BC: the same wrong coordinates in two
+# rows, about 4,000 km outside BC.
 OUTLIERS = {"features_outside_grid": 2, "objectids_outside_grid": [150984, 150985]}
 
 
@@ -513,15 +499,15 @@ def test_the_recorded_identifiers_are_capped():
 
 
 def test_the_two_known_records_pass_the_guard_and_are_recorded():
-    """The live reading on points, every run since the first: exactly two,
-    OBJECTID 150984 and 150985 (DESIGN.md 4)."""
+    """The real reading on points: exactly two, OBJECTID 150984 and
+    150985."""
     assert checks.checked_objectids(
         "points", [150984, 150985], 2, "outside the grid envelope") == [150984, 150985]
 
 
 def test_a_record_outside_bc_is_reported_with_no_history_at_all():
-    """The whole point of a finding. It needs no comparison run, so it is
-    reported on a BASELINE, which is what every run had been so far."""
+    """A finding needs no earlier run to compare against, so it is reported
+    even on a BASELINE run."""
     finding = checks.outside_bc_finding("points", metrics(**OUTLIERS))
 
     assert finding is not None
@@ -532,16 +518,14 @@ def test_a_record_outside_bc_is_reported_with_no_history_at_all():
 
 
 def test_the_finding_does_not_change_the_run_status():
-    """THE MOST IMPORTANT TEST IN THIS FILE.
+    """AN IMPORTANT TEST.
 
-    backup.promote_monthly promotes only a set whose paired check returned
-    PASS, so any permanently non-PASS status permanently blocks the monthly
-    tier. Two known records nobody disputes would trade away every monthly
-    restore point for as long as they went uncorrected, which is a worse
-    outcome than the silence this finding exists to end (DESIGN.md 7.6.1).
+    A DATA_FAIL status blocks monthly promotion. If a finding could make a
+    run fail, a few known bad records would stop every monthly backup copy
+    until someone corrected them.
 
-    The assertion is that the status is exactly what it would have been if
-    the finding did not exist."""
+    The status must be exactly what it would have been without the
+    finding."""
     outside = metrics(**OUTLIERS)
     assert checks.outside_bc_finding("points", outside)
 
@@ -675,8 +659,8 @@ def test_the_finding_reaches_the_summary_that_becomes_the_email_body():
 # ---------------------------------------------------------------------------
 
 def test_first_run_with_nothing_wrong_is_baseline():
-    """DESIGN.md 7.5: not a pass, not a failure, and not eligible for
-    promotion to the monthly tier."""
+    """Not a pass, not a failure, and not eligible for promotion to the
+    monthly tier."""
     found = checks.evaluate_layer("lines", metrics(), None, None, None, LINES_THRESHOLDS)
     assert found == []
     assert statuses(found, has_comparison=False) == "BASELINE"
@@ -688,8 +672,8 @@ def test_a_clean_run_with_history_is_pass():
 
 
 def test_fail_outranks_warn():
-    """Both severities present must report the more serious one, because only
-    DATA_FAIL pauses pruning and gates the Phase 2 push."""
+    """When both severities are present, the more serious one is reported,
+    because only DATA_FAIL pauses pruning and blocks monthly promotion."""
     found = [
         checks.Violation("lines", "extent", "WARN", "daily", "moved"),
         checks.Violation("lines", "schema", "FAIL", "daily", "dropped"),
@@ -716,8 +700,8 @@ def test_the_five_statuses_are_the_complete_set():
 # ---------------------------------------------------------------------------
 
 def test_the_comparison_skips_a_failed_run():
-    """Comparing today against yesterday's anomaly is how a mass deletion
-    becomes the new normal overnight and the alert stops firing."""
+    """If today were compared against a day with a mass deletion, the
+    deletion would look normal and the alert would stop."""
     history = [
         {"date_stamp": "2026-08-13", "status": "DATA_FAIL", "layers": {}},
         {"date_stamp": "2026-08-12", "status": "PASS", "layers": {}},
@@ -817,8 +801,8 @@ def test_a_suppression_does_not_leak_to_another_layer_or_rule():
 
 
 def test_quoted_and_unquoted_yaml_dates_both_work():
-    """PyYAML parses an unquoted 2026-09-14 into a date and a quoted one into
-    a string, and a config edited by hand will contain both over time."""
+    """PyYAML reads an unquoted 2026-09-14 as a date and a quoted one as a
+    string. People editing config.yml by hand will write both."""
     config = {"suppressions": [suppression(**{"from": "2026-09-14", "until": "2026-09-30"})]}
     counted, suppressed = checks.apply_suppressions([VIOLATION], config, "2026-09-20")
     assert counted == []
@@ -844,17 +828,183 @@ def test_an_empty_suppressions_block_is_fine():
 
 
 # ---------------------------------------------------------------------------
+# Checking the suppressions written in config.yml
+#
+# A suppression only works if its rule and layer are spelled exactly as
+# checks.py uses them. A misspelled one never matches anything, and nothing
+# warns about it: the alert it was meant to hold back is sent anyway. So the
+# last test in this section checks every entry in the real config.yml. It
+# passes when the list is empty, and when every entry is correct and has not
+# yet ended. Once an entry's end date has passed, it fails as a reminder to
+# remove it.
+# ---------------------------------------------------------------------------
+
+def rule_names_in_checks():
+    """Every rule name checks.py can report.
+
+    Read from the Violation(...) calls in checks.py (the rule name is the
+    second argument), so a rule added later is picked up without changing
+    this file.
+    """
+    source = (ROOT / "checks.py").read_text(encoding="utf-8")
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "Violation"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+        ):
+            names.add(node.args[1].value)
+    return names
+
+
+def suppression_problems(config, today):
+    """What is wrong with the suppressions in a config, as readable lines.
+
+    An empty list means every entry is correct and has not ended yet.
+    """
+    rule_names = rule_names_in_checks()
+    layer_names = set(config["layers"])
+    problems = []
+
+    for entry in config.get("suppressions") or []:
+        if entry.get("rule") not in rule_names:
+            problems.append(
+                f"{entry!r}: '{entry.get('rule')}' is not a rule name. "
+                f"Use one of: {', '.join(sorted(rule_names))}."
+            )
+        if entry.get("layer") not in layer_names:
+            problems.append(
+                f"{entry!r}: '{entry.get('layer')}' is not a layer. "
+                f"Use one of: {', '.join(sorted(layer_names))}."
+            )
+        if not str(entry.get("reason") or "").strip():
+            problems.append(
+                f"{entry!r}: add a 'reason' saying what the change is and who "
+                f"approved it."
+            )
+
+        # The same date reading the check job uses, so a date it would
+        # reject is reported here too.
+        try:
+            starts = checks.suppression_date(entry, "from")
+            ends = checks.suppression_date(entry, "until")
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        if starts > ends:
+            problems.append(f"{entry!r}: 'from' is after 'until'.")
+        if ends < today:
+            problems.append(
+                f"{entry!r}: ended on {ends}. It no longer does anything - "
+                f"remove it from config.yml."
+            )
+
+    return problems
+
+
+BOTH_LAYERS = {"lines": {}, "points": {}}
+SEPTEMBER_20 = datetime.date(2026, 9, 20)
+
+
+def test_the_rule_names_are_read_from_checks_py():
+    found = rule_names_in_checks()
+    assert {
+        "zero_features", "feature_count", "total_length", "extent",
+        "bin_disappeared", "bin_count_change", "schema", "missing_rate",
+    } <= found
+
+
+def test_a_correct_current_suppression_has_no_problems():
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression()]}
+    assert suppression_problems(config, SEPTEMBER_20) == []
+
+
+def test_a_suppression_is_still_current_on_its_last_day():
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression()]}
+    assert suppression_problems(config, datetime.date(2026, 9, 30)) == []
+
+
+def test_a_misspelled_rule_is_caught():
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression(rule="feature_counts")]}
+    problems = suppression_problems(config, SEPTEMBER_20)
+    assert len(problems) == 1
+    assert "'feature_counts' is not a rule name" in problems[0]
+
+
+def test_the_spatial_bins_section_name_is_not_a_rule_name():
+    """An easy mistake: thresholds in config.yml has a spatial_bins section,
+    but the rules inside it are called bin_disappeared and bin_count_change.
+    A suppression for 'spatial_bins' would never match anything."""
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression(rule="spatial_bins")]}
+    problems = suppression_problems(config, SEPTEMBER_20)
+    assert len(problems) == 1
+    assert "bin_disappeared" in problems[0]
+
+
+def test_an_unknown_layer_is_caught():
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression(layer="point")]}
+    problems = suppression_problems(config, SEPTEMBER_20)
+    assert len(problems) == 1
+    assert "'point' is not a layer" in problems[0]
+
+
+def test_a_missing_reason_is_caught():
+    for reason in (None, "", "   "):
+        config = {"layers": BOTH_LAYERS, "suppressions": [suppression(reason=reason)]}
+        problems = suppression_problems(config, SEPTEMBER_20)
+        assert len(problems) == 1, reason
+        assert "add a 'reason'" in problems[0]
+
+
+def test_a_missing_date_is_caught():
+    for missing in ("from", "until"):
+        entry = suppression()
+        del entry[missing]
+        config = {"layers": BOTH_LAYERS, "suppressions": [entry]}
+        problems = suppression_problems(config, SEPTEMBER_20)
+        assert len(problems) == 1, missing
+        assert f"no '{missing}' date" in problems[0]
+
+
+def test_dates_in_the_wrong_order_are_caught():
+    entry = suppression(**{"from": datetime.date(2026, 9, 30), "until": datetime.date(2026, 9, 14)})
+    config = {"layers": BOTH_LAYERS, "suppressions": [entry]}
+    problems = suppression_problems(config, datetime.date(2026, 9, 1))
+    assert problems == [f"{entry!r}: 'from' is after 'until'."]
+
+
+def test_a_finished_suppression_is_caught():
+    config = {"layers": BOTH_LAYERS, "suppressions": [suppression()]}
+    problems = suppression_problems(config, datetime.date(2026, 10, 1))
+    assert len(problems) == 1
+    assert "ended on 2026-09-30" in problems[0]
+
+
+def test_the_suppressions_in_config_yml_are_correct_and_current():
+    """Checks the real config.yml. Passes when the suppressions list is empty,
+    or when every entry is correct and has not ended. If it fails, the
+    message says which entry and what to fix. A finished entry fails from the
+    day after its end date, as a reminder to remove it."""
+    # Today in the configured timezone - the same "today" the check job uses.
+    today = datetime.date.fromisoformat(checks.local_date_stamp(REAL_CONFIG))
+    problems = suppression_problems(REAL_CONFIG, today)
+    assert problems == [], "\n".join(problems)
+
+
+# ---------------------------------------------------------------------------
 # The whole run, with every boundary replaced by a hand-written stand-in
 #
-# Everything above tests a pure function. That leaves the wiring untested, and
-# the wiring is where a validity finding is easiest to lose: collected and
-# never put in the details, or in the details and never in the metrics file,
-# and in both cases the job goes green and says nothing. Deliberately breaking
-# each of those found no failing test until this section existed.
+# The tests above call single functions. These run the real run_checks, to
+# check that results are passed along correctly - for example that a validity
+# finding ends up both in the run's details and in the metrics file. A
+# mistake there would not raise an error; the finding would simply go
+# missing.
 #
-# Nothing here touches AGOL, object storage or the network either. The four
-# functions that would are replaced, and what is left is the real run_checks
-# deciding what to do with measurements it is handed.
+# Nothing here touches ArcGIS Online, object storage or the network. The
+# functions that would are replaced with hand-written stand-ins.
 # ---------------------------------------------------------------------------
 
 def run_checks_with(monkeypatch, measurements, history=()):
@@ -880,8 +1030,8 @@ def run_checks_with(monkeypatch, measurements, history=()):
 
 
 def outlier_measurements():
-    """Both layers as they actually stand: lines clean, points carrying the
-    two uncorrected records of DESIGN.md 4."""
+    """Both layers as they really are: lines clean, points with the two
+    known records outside BC."""
     return {
         "lines": metrics(features_outside_grid=0),
         "points": metrics(feature_count=53987, **OUTLIERS),
@@ -889,8 +1039,8 @@ def outlier_measurements():
 
 
 def test_a_baseline_run_reports_the_finding_and_is_still_baseline(monkeypatch):
-    """The run every production check has been so far. It compares nothing,
-    and it must still say the two records are outside the province."""
+    """A first run compares nothing, but must still say the two records are
+    outside the province."""
     measurements = outlier_measurements()
     result, written = run_checks_with(monkeypatch, measurements)
 
@@ -975,13 +1125,12 @@ def test_the_metrics_key_is_the_name_backup_prune_metrics_can_parse():
 
 
 def test_checks_does_not_import_backup():
-    """A hard portability requirement, not a preference. checks.py is called
-    from the staging script on the NRIDS server in Phase 2, and backup.py
-    imports pyogrio to read a File Geodatabase - a GDAL dependency with no
-    business on that server just to run a few queries.
+    """checks.py must be able to run without pyogrio (GDAL) or arcpy, so it
+    can be called from other environments (for example the staging server).
+    backup.py imports pyogrio, so checks.py must not import backup.py.
 
-    Read from the parsed module rather than by searching the text, so that
-    discussing any of these names in a comment does not fail the test."""
+    Reads the parsed imports rather than searching the text, so mentioning
+    these names in a comment does not fail the test."""
     source = (Path(__file__).resolve().parent.parent / "checks.py").read_text(encoding="utf-8")
 
     imported = set()
@@ -994,8 +1143,8 @@ def test_checks_does_not_import_backup():
     assert "backup" not in imported
     assert "pyogrio" not in imported
     assert "arcpy" not in imported
-    # The dependency list in the implementation plan, plus the standard
-    # library and this project's own storage module.
+    # It should use arcgis and this project's storage module (plus the
+    # standard library).
     assert imported & {"arcgis", "storage"} == {"arcgis", "storage"}
 
 
@@ -1026,7 +1175,7 @@ def test_the_summary_leads_with_the_most_serious_violation():
 
 
 # ---------------------------------------------------------------------------
-# The retry, added 2026-09-03 after a measured failure (DESIGN.md 7.6.4)
+# Retrying a failed query once (see checks.attempt_query)
 # ---------------------------------------------------------------------------
 
 
@@ -1045,8 +1194,8 @@ def failing_call(failures, value="answered"):
 
 
 def test_a_query_that_fails_once_is_asked_again():
-    """Six of 1,020 grid queries failed on 2026-09-03 and all six recovered on
-    the first immediate retry. One failure used to discard the whole run."""
+    """In testing, the occasional failed grid query always worked on an
+    immediate second try."""
     retries = []
     call = failing_call(1)
 
@@ -1056,10 +1205,8 @@ def test_a_query_that_fails_once_is_asked_again():
 
 
 def test_a_query_that_fails_twice_still_raises():
-    """The property the retry must not take away. A service that fails twice
-    running is an outage, and the run has to refuse to record numbers rather
-    than paper over it - the guards exist so a plausible wrong number cannot
-    reach a metrics file."""
+    """A service that fails twice in a row is having an outage, and the run
+    must stop rather than record numbers it cannot trust."""
     call = failing_call(2)
 
     with pytest.raises(RuntimeError):
@@ -1067,8 +1214,8 @@ def test_a_query_that_fails_twice_still_raises():
 
 
 def test_a_query_that_works_records_no_retry():
-    """The count is what makes a degrading service visible before it is an
-    outage, so it has to stay at zero on an ordinary run."""
+    """The retry count is an early sign of an unreliable service, so it must
+    stay at zero on a normal run."""
     retries = []
     call = failing_call(0)
 
@@ -1078,8 +1225,8 @@ def test_a_query_that_works_records_no_retry():
 
 
 def test_the_retry_list_is_optional():
-    """count_in_envelope is called from three places and only one of them
-    threads a list. Retrying must not depend on somebody remembering to."""
+    """count_in_envelope is called from several places, and not all of them
+    pass a list. Retrying must work either way."""
     call = failing_call(1)
 
     assert checks.attempt_query("envelope count", call) == "answered"
@@ -1089,13 +1236,10 @@ def test_the_retry_list_is_optional():
 # ---------------------------------------------------------------------------
 # collect_layer_metrics itself
 #
-# Everything else in this file tests the rules, which take a metrics dict and
-# return violations, and tests/test_checks.py's whole-run test replaces
-# collect_layer_metrics with a stand-in. So until 2026-09-03 nothing exercised
-# the body of the function that actually assembles a metrics dict - and an
-# edit that returned early from it passed all 230 tests while collecting
-# almost nothing. The run finished in three seconds and wrote a 1.3 KB
-# metrics file where a real one is 22 KB, which is how it was caught.
+# Most of this file tests the rules, and the whole-run tests replace
+# collect_layer_metrics with a stand-in. These tests run the real
+# collect_layer_metrics against a stand-in layer, so a change that makes it
+# skip measurements (for example by returning early) is caught.
 # ---------------------------------------------------------------------------
 
 
@@ -1237,17 +1381,15 @@ def test_an_empty_layer_returns_early_and_says_so(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# A dropped field (DESIGN.md 7.6.5)
+# A deleted field
 #
-# Drill scenario 6b deleted TWRK_TAG from the points test copy and expected
-# DATA_FAIL: the schema changed. The run reported SYSTEM_FAIL instead - the
-# per-field missing-value query was rejected, collection aborted, and the
-# fingerprint that would have named the field was thrown away with it. That
-# routes to the developer rather than the data owner, writes no metrics, and
-# in Phase 2 fails OPEN, because the staging script aborts on DATA_FAIL only.
+# If a field named in config.yml is deleted from the layer, the run must
+# report a schema change (DATA_FAIL, naming the field), not stop with a
+# SYSTEM_FAIL because a query on the missing field was rejected. A
+# SYSTEM_FAIL would go only to the developer and save no metrics.
 #
-# The stand-in raises on a query naming a dropped field, exactly as the
-# service does, so these tests fail if the query is ever issued again.
+# The stand-in raises an error on a query naming a deleted field, just as the
+# service does, so these tests fail if such a query is ever sent.
 # ---------------------------------------------------------------------------
 
 
@@ -1261,8 +1403,8 @@ def test_a_dropped_field_does_not_abort_collection(monkeypatch):
 
     assert metrics["absent_fields"] == ["TWRK_TAG"]
     assert "TWRK_TAG" not in metrics["missing_counts"]
-    # Everything else was still measured, which is the whole point: the run
-    # keeps its feature count, its grid and its fingerprint.
+    # Everything else was still measured: the feature count, the grid and
+    # the schema fingerprint.
     assert metrics["feature_count"] == 100
     assert metrics["missing_counts"] == {"FEATURE_CODE": 0}
     assert metrics["spatial_bins_populated"] == 1
@@ -1334,22 +1476,21 @@ def test_every_configured_field_present_leaves_the_absent_list_empty(monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# Missing values, by null or by blank string (DESIGN.md 7.6.3)
+# Missing values: NULL or empty string
 #
-# The rule exists to catch a failed field calculation. ArcGIS Pro's Calculate
-# Field blanks a text field by writing an empty string, so `IS NULL` alone
-# could not see the thing it was written for: drill scenario 7 blanked 3,068
-# works tags and the metric moved by zero. What is under test here is which
-# SQL gets issued, so the stand-in below answers by where clause.
+# The rule is meant to catch a field calculation gone wrong. ArcGIS Pro's
+# Calculate Field blanks a text field by writing an empty string, so counting
+# NULL alone would miss it. These tests check which SQL is sent, so the
+# stand-in below answers by where clause.
 # ---------------------------------------------------------------------------
 
 
 class RecordingLayer:
     """Answers a count query from a table of where clauses, and remembers.
 
-    The two forms return the numbers actually measured on the points service
-    on 2026-09-03, so a revert to `IS NULL` alone does not merely fail - it
-    fails with the real 5.4x gap in the message.
+    The two where clauses return the real counts measured on the points
+    service, so going back to `IS NULL` alone fails with the real difference
+    in the message.
     """
 
     def __init__(self, counts):
@@ -1407,25 +1548,20 @@ def test_the_rate_rule_fires_on_a_blanked_field():
 
 
 # ---------------------------------------------------------------------------
-# The re-baseline, and why it needed no suppression
+# The change of definition on 2026-09-08
 #
-# A dated suppression was written into config.yml for the 2026-09-08 change
-# and removed the same day: the run proved there was nothing to suppress,
-# because the metric was renamed along with the query. check_missing_rate
-# reads missing_rates_percent, no file written before that day holds one, and
-# a rule with no comparison raises nothing.
-#
-# That is a better mechanism than a dated window - it cannot be got wrong by
-# guessing the wrong dates - and it has the same cost, which is that the rule
-# did not run that day. Both halves are asserted here.
+# Metrics files before 2026-09-08 have null_rates_percent (NULL only); later
+# ones have missing_rates_percent (NULL or empty string). check_missing_rate
+# only reads missing_rates_percent, so it never compares across the change
+# and raises nothing on the first run after it. From the next run on, it
+# works normally. Both are checked here.
 # ---------------------------------------------------------------------------
 
 
 def test_the_rule_is_silent_across_the_rename_rather_than_raising_forty_points():
-    """The real numbers either side, from the production files of 2026-09-07
-    and 2026-09-08. A forty-point move would be a WARN, and WARN now reaches
-    the data owner - so if this ever starts firing on a rename, somebody gets
-    an unexplained alert about a definition change."""
+    """The real numbers from either side of the change. A forty-point move
+    would be a WARN, which goes to the data owner, so a change of definition
+    must not trigger it."""
     before = metrics()
     before.pop("missing_rates_percent")
     before["null_rates_percent"] = {"TWRK_TAG": 9.2557}
@@ -1445,24 +1581,16 @@ def test_the_rule_is_live_again_the_run_after():
     assert [v.rule for v in found] == ["missing_rate"]
 
 
-def test_the_suppressions_block_is_empty_in_normal_operation():
-    """It is not a place to accumulate expired entries. A block nobody reads
-    is one nobody reads before adding the next."""
-    assert load_real_config()["suppressions"] == []
-
-
 # ---------------------------------------------------------------------------
-# Null geometry (DESIGN.md 4.2, 7.6.2)
+# Features with no geometry
 #
-# A feature with no geometry is counted by `where=1=1` and matched by neither
-# spatial predicate, so each one moved the partition sum by exactly one and
-# LIVE_EDIT_TOLERANCE absorbed it. At six the guard raised, the run reported
-# SYSTEM_FAIL and wrote NO METRICS AT ALL - a handful of bad records blinding
-# the whole integrity check, daily, until data belonging to another
-# organisation was corrected.
+# A feature with no geometry is in the layer count but is neither inside nor
+# outside the grid rectangle. These features are counted separately and
+# subtracted, so a few of them cannot make the grid sanity check fail (which
+# would stop the whole run with a SYSTEM_FAIL and save no metrics).
 #
-# Lines stood at three on 2026-09-01 and at one on 2026-09-08 (OBJECTID
-# 420170); points has never had any.
+# The lines layer has had between one and three such features; points has
+# had none.
 # ---------------------------------------------------------------------------
 
 
@@ -1485,10 +1613,8 @@ def test_six_null_geometries_no_longer_stop_the_run(monkeypatch):
 
 
 def test_the_guard_still_fails_on_a_partition_that_does_not_add_up():
-    """The property that must not be lost. This guard has caught three
-    well-formed wrong answers already (DESIGN.md 12) and its whole value is
-    that it fails loudly on a malformed filter. Twenty features unaccounted
-    for and unexplained still stops the run."""
+    """The sanity check must still catch a broken geometry filter. Twenty
+    features missing with no explanation must still stop the run."""
     layer = StandInLayer(100, null_geometry_objectids=range(420170, 420190))
 
     with pytest.raises(RuntimeError, match="not returning a partition"):
@@ -1544,8 +1670,8 @@ def test_the_null_geometry_finding_names_the_records():
 
 
 def test_one_null_geometry_reads_as_a_sentence():
-    """The live reading on lines at 2026-09-08. It is read by the data owner
-    in an email, not only by us in a log."""
+    """A real reading on lines. The data owner reads this line in an email,
+    so it must read as a plain sentence."""
     finding = checks.null_geometry_finding("lines", {
         "features_with_null_geometry": 1,
         "objectids_with_null_geometry": [420170],
@@ -1561,11 +1687,9 @@ def test_no_null_geometry_produces_no_finding():
 
 
 def test_the_null_geometry_finding_is_not_a_rule_and_does_not_block_promotion(monkeypatch):
-    """The most important property of a finding, asserted for the second one
-    as it already is for the first. A severity here would hold the status off
-    PASS for as long as the records stood, and backup.promote_monthly would
-    never promote again - three records nobody disputes costing every monthly
-    restore point. DESIGN.md 7.6.1."""
+    """Same as for the outside-BC finding: a finding must not change the
+    status, or a few bad records could block monthly promotion until they
+    were corrected."""
     measurements = {
         "lines": metrics(
             features_outside_grid=0, objectids_outside_grid=[],

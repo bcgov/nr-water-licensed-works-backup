@@ -1,37 +1,37 @@
 """Entry point for the scheduled daily check job.
 
     python run_checks.py
-    python run_checks.py --config spec/drill/config.drill.yml
+    python run_checks.py --config path/to/test_config.yml
 
-Reads a configuration file, runs one set of integrity checks, prints what
-happened and exits 0 or 1.
+Reads the configuration, runs one set of integrity checks, logs the result,
+and exits 0 or 1.
 
-The --config argument exists for the drills (DESIGN.md 7.8.3), which need a
-test configuration naming the test items and a SEPARATE STORAGE PREFIX -
-sharing the production one would write deliberately damaged measurements into
-metrics/, where the next real check would compare against them. It defaults to
-config.yml, which is what the scheduled workflow runs.
+--config defaults to config.yml, which is what the scheduled workflow uses.
+A different file can point the run at test copies of the layers. That file
+must also use a SEPARATE STORAGE PREFIX. Otherwise the test measurements are
+written into the production metrics/ history, and the next real check
+compares against them.
 
-The exit code is deliberately not a copy of the status. PASS, BASELINE and
-WARN all exit 0: a WARN is below the action threshold by definition, and a
-workflow that goes red on one trains everybody to ignore a red workflow,
-which is the failure DESIGN.md 8.4 spends its length avoiding. DATA_FAIL and
-SYSTEM_FAIL exit 1 so the run is visibly failed, and so does a failed status
-write whatever the verdict was: a run the notifier will never hear about must
-not go green.
+Exit codes:
 
-Nothing downstream depends on that exit code. Alerting is driven by the
-status object written under status/ at the end of every run, whatever the
-outcome, which is what makes silence meaningful: the staleness rule in
-DESIGN.md 8.2 treats an expected slot with nothing new there as a stopped
-pipeline.
+    0   PASS, BASELINE or WARN. A WARN is below the level that needs action,
+        and a workflow that turned red for it would teach people to ignore
+        red workflows.
+    1   DATA_FAIL or SYSTEM_FAIL, or the status object could not be written
+        (whatever the result was), because the notification job will never
+        hear about that run.
 
-Writing it is this script's job rather than run_checks()'. Phase 2 calls
-run_checks() from the staging script on the NRIDS server as a gate, and a
-gate call should not publish a status object that the notifier would read as
-the day's scheduled check.
+Alerts do not depend on the exit code. They come from the status object that
+every run writes under status/. If an expected run leaves no status object,
+the notification job reports that the job did not run.
 
-A run takes roughly six minutes, nearly all of it the 1,020 spatial grid
+The status object is written here and not inside run_checks(). That keeps
+run_checks() safe to call from another script - for example the nightly
+staging script, if it is ever changed to run the checks before it pushes
+(Phase 2). That call should not write a status object that the notification
+job would mistake for the scheduled daily check.
+
+A run takes about six minutes, nearly all of it the 1,020 spatial grid
 queries per layer.
 """
 
@@ -47,8 +47,8 @@ import storage
 
 DEFAULT_CONFIG_PATH = "config.yml"
 
-# DATA_FAIL is a data problem and SYSTEM_FAIL is an operational one. Both
-# mean this run did not deliver a clean check, so both fail the step.
+# DATA_FAIL is a data problem and SYSTEM_FAIL is a technical one. Either way
+# the run did not produce a clean check, so both fail the workflow step.
 FAILING_STATUSES = ("DATA_FAIL", "SYSTEM_FAIL")
 
 
@@ -65,11 +65,10 @@ def parse_arguments(argv):
     parser.add_argument(
         "--config", default=DEFAULT_CONFIG_PATH,
         help=(
-            "Path to the configuration file (default: config.yml). The "
-            "drills point this at a test configuration naming the test "
-            "items and a separate storage prefix, so that deliberately "
-            "damaged measurements never land in the production history. "
-            "DESIGN.md 7.8.3."
+            "Path to the configuration file (default: config.yml). Use a "
+            "separate file, with its own storage prefix, to run against "
+            "test copies of the layers without mixing their measurements "
+            "into the production history."
         ),
     )
     return parser.parse_args(argv)
@@ -81,8 +80,8 @@ def main(argv=None):
         level=config.get("logging", {}).get("level", "INFO"),
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
-    # The arcgis package narrates its own portal calls at INFO, which buries
-    # the account of the run under 1,020 grid queries.
+    # The arcgis package logs every portal call at INFO. With 1,020 grid
+    # queries per layer, that would hide this job's own log lines.
     logging.getLogger("arcgis").setLevel(logging.WARNING)
 
     result = checks.run_checks(config)
@@ -92,18 +91,16 @@ def main(argv=None):
     for line in result.details:
         logger.info("  %s", line)
 
-    # The verdict is logged first, so a storage failure here cannot bury it.
+    # The result is logged first, so it is not lost if the status write fails.
     status_written = True
     try:
         store = storage.connect_to_storage(config)
         status.write_status(store, config, status.CHECKS_JOB, result)
     except Exception as exc:
-        # If the run failed because object storage was unreachable then this
-        # fails too and no status object appears. That is the designed
-        # behaviour rather than a gap - the notifier's staleness rule turns
-        # the silence into an alert of its own - but it is not swallowed. A
-        # failed write is an operational failure and not a WARN, so the step
-        # goes red even on a run that found nothing wrong in the data.
+        # If object storage is unreachable, this write fails too and no status
+        # object is written. The notification job then reports the run as
+        # missing. The step is also marked as failed, even when the data
+        # itself was fine, so the problem shows in GitHub Actions.
         status_written = False
         logger.error(
             "Could not write the status object, so the notification job will "

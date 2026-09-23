@@ -1,19 +1,18 @@
-"""Known-answer tests for the restore tool and, mostly, for its fence.
+"""Known-answer tests for the restore tool and, mostly, for its safety checks.
 
     python -m pytest tests -q
 
-This is the only file in the repository that can delete a feature, so most of
-what is asserted here is not behaviour but *shape*: that nothing imports it,
-that no workflow can reach it, that it reads no configuration, that it holds
-no storage credentials, and that the production items are refused before
-anything else in the run happens.
+restore/restore_layer.py is the only file in the repository that can delete
+a feature. So most of these tests check how it is kept separate: nothing
+imports it, no workflow can run it, it reads no configuration, it has no
+storage credentials, and the production items are refused before anything
+else happens.
 
-The behavioural half covers the refusals themselves and the artifact
-verification, which are the steps standing between a mistyped item ID and an
-emptied production layer. Every one of them is a pure function of its
-arguments, so all of it runs with no network, no credentials and no layer.
+The rest test the refusals themselves and the artifact checks, which stand
+between a mistyped item ID and an emptied production layer. They need no
+network, no credentials and no layer.
 
-Nothing here touches ArcGIS Online. Nothing here is capable of it.
+Nothing here touches ArcGIS Online.
 """
 
 import ast
@@ -72,9 +71,9 @@ def imported_names(source):
 
 
 def test_no_pipeline_module_imports_the_restore_tool():
-    """DESIGN.md 11 and 7.8.4. The scheduled pipeline is read-only with
-    respect to the feature layers, and it stays that way by there being no
-    path from any of it to this file. An import is that path."""
+    """The scheduled pipeline is read-only with respect to the feature
+    layers. It stays that way because no pipeline code can reach this file,
+    and an import would be such a path."""
     for module in PIPELINE_MODULES:
         names = imported_names((ROOT / module).read_text(encoding="utf-8"))
         assert "restore_layer" not in names, f"{module} imports the restore tool"
@@ -82,10 +81,9 @@ def test_no_pipeline_module_imports_the_restore_tool():
 
 
 def test_no_workflow_can_reach_the_restore_tool():
-    """This repository is public and its workflows accept workflow_dispatch.
-    A destructive path behind a button anybody with write access can press is
-    exactly what DESIGN.md 11.3 refuses, which is also why the drill
-    credentials are never GitHub secrets."""
+    """The workflows can be started by hand (workflow_dispatch). A restore
+    must never be one button press away, which is also why restore
+    credentials are never stored as GitHub secrets."""
     files = list((ROOT / ".github" / "workflows").glob("*.yml"))
     files.append(ROOT / "jenkins" / "Jenkinsfile")
     assert files, "no workflow files were found, so this test proves nothing"
@@ -173,9 +171,8 @@ def test_the_production_check_runs_before_anything_else():
 
 
 def test_both_production_items_are_known():
-    """Hard-coded here rather than read from config.yml, so that knowing which
-    layers are live is a property of this file and not of what it was handed.
-    DESIGN.md 7.8.4."""
+    """Listed in the restore tool itself, not read from config.yml, so the
+    protection cannot be removed by editing settings."""
     assert set(restore_layer.PRODUCTION_ITEMS) == {LINES_ITEM, POINTS_ITEM}
 
 
@@ -183,17 +180,16 @@ def test_both_production_items_are_known():
 def test_a_production_item_is_refused_by_default(item_id):
     with pytest.raises(ValueError) as refusal:
         restore_layer.check_target_allowed(item_id, production=False, approved_by=None)
-    # The refusal has to say how to proceed legitimately, or the next thing
-    # that happens is somebody editing the constant out.
+    # The refusal must say how to proceed properly, so nobody is tempted to
+    # edit the protection out.
     assert "--production" in str(refusal.value)
     assert "--approved-by" in str(refusal.value)
 
 
 @pytest.mark.parametrize("approver", [None, "", "   "])
 def test_production_needs_a_named_approver(approver):
-    """A restore discards every edit since the artifact was taken. Who
-    accepted that is part of the record, and the terminal window is not a
-    record."""
+    """A restore discards every edit since the artifact was taken. The name
+    of whoever approved that is written to the log."""
     with pytest.raises(ValueError):
         restore_layer.check_target_allowed(LINES_ITEM, production=True, approved_by=approver)
 
@@ -203,9 +199,9 @@ def test_production_is_allowed_once_it_is_unlocked():
 
 
 def test_a_test_copy_needs_no_unlock():
-    """The drill runs against copies and must not need the production flag for
-    them - if it did, the flag would be typed a dozen times a day and would
-    stop meaning anything."""
+    """Restoring a test copy must not need the production flag. If it did,
+    people would type the flag out of habit and it would stop meaning
+    anything."""
     restore_layer.check_target_allowed(TEST_COPY_ITEM, production=False, approved_by=None)
 
 
@@ -308,7 +304,7 @@ def test_a_manifest_with_no_checksum_is_refused(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# The duplicated fingerprint, which is load-bearing
+# The copied schema_fingerprint must match the original in status.py
 # ---------------------------------------------------------------------------
 
 
@@ -364,8 +360,8 @@ def test_a_retyped_field_is_named():
 
 
 def test_changed_domains_and_subtypes_are_reported():
-    """Both survive an export and an append or they do not, and which it is
-    the restore drill answers. Either way a person has to be told."""
+    """If domains or subtypes differ after a restore, a person has to be
+    told."""
     expected = restore_layer.schema_fingerprint(PROPERTIES)
     stripped = json.loads(json.dumps(expected))
     stripped["domains"] = {}
@@ -398,9 +394,8 @@ def test_nothing_happens_without_execute():
 
 
 def test_there_is_no_default_target():
-    """DESIGN.md 7.8.4: explicit targets, no defaults. A tool with a default
-    target acts on the wrong thing the first time somebody forgets an
-    argument."""
+    """Every target must be given explicitly. With a default, forgetting an
+    argument would restore into the wrong layer."""
     for missing in ("--item-id", "--layer-index", "--fgdb"):
         arguments = [a for a in BASE_ARGUMENTS]
         index = arguments.index(missing)
@@ -410,18 +405,16 @@ def test_there_is_no_default_target():
 
 
 def test_globalids_are_preserved_unless_asked_otherwise():
-    """DESIGN.md 11.1 makes preserving them the documented path. Whether the
-    service actually honours it is what the restore drill records."""
+    """The tool asks the service to keep GlobalIDs by default. (Whether the
+    service actually keeps them has not been confirmed.)"""
     assert restore_layer.parse_arguments(BASE_ARGUMENTS).no_preserve_globalids is False
 
 
 # ---------------------------------------------------------------------------
-# The pre-flight, and the ordering that is the whole of it (DESIGN.md 11.1)
+# Checks that must happen BEFORE the delete
 #
-# Three things could be checked before the irreversible delete and none were.
-# Each one is about moving a check earlier rather than adding a new one, and
-# each was found the same way: by asking what state the layer would be in if
-# the next line failed.
+# Each of these would leave the layer empty if it only failed after the
+# delete, so they are all done first.
 # ---------------------------------------------------------------------------
 
 
@@ -433,9 +426,9 @@ def reduced_schema(*dropped):
 
 
 def test_a_layer_missing_a_field_the_artifact_has_is_refused_before_the_delete():
-    """Drill scenario 6b, as a known-answer test. The restore put all 53,993
-    features back and TWRK_TAG stayed gone, its column silently empty, and
-    the run reported success."""
+    """Seen on a test copy: after TWRK_TAG was deleted from the layer, a
+    restore put all 53,993 features back without it and still reported
+    success."""
     artifact_schema = restore_layer.schema_fingerprint(PROPERTIES)
 
     with pytest.raises(ValueError) as refused:

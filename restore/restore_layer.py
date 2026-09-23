@@ -1,81 +1,64 @@
 """Restore one hosted feature layer from a backup artifact.
 
 Run by a person, by hand, after the data owner has approved the restore. It
-is not part of the pipeline: nothing imports it, no workflow references it,
-and no scheduled job can reach it. It is here because an unrehearsed recovery
-path is the risk this whole project exists to guard against, and a restore
-tool that has never been run is not a recovery path.
+is not part of the pipeline: nothing imports it, no workflow uses it, and no
+scheduled job can run it. The step-by-step procedure is in the developer
+guide ("Restoring a layer in place", docs/developer-guide/restore-inplace.md).
 
     python restore/restore_layer.py --item-id <id> --layer-index 0 \
         --fgdb path/to/points.gdb.zip
 
-That describes what it would do and stops. Nothing is changed without
---execute, and --execute still asks for typed confirmation.
+Without --execute it only describes what it would do, and stops. With
+--execute it still asks you to type a confirmation.
 
-WHAT IT DOES, IN THIS ORDER, AND THE ORDER IS THE POINT:
+WHAT IT DOES, IN THIS ORDER:
 
-    1. verify the artifact's SHA-256 against the manifest beside it
-    2. read the target layer and report what is about to be destroyed
-    3. compare the layer's schema against the artifact's, and refuse if the
-       layer is missing fields the artifact has
+    1. check the artifact's SHA-256 against the manifest next to it
+    2. read the target layer and report what is about to be replaced
+    3. compare the layer's fields with the artifact's, and stop if the layer
+       is missing fields the artifact has
     4. ask for confirmation
     5. upload the artifact to ArcGIS Online as a temporary item
-    6. delete_features(where="1=1")
-    7. append from the uploaded item, preserving GlobalIDs
-    8. verify the count, extent and schema against the manifest
+    6. delete every feature: delete_features(where="1=1")
+    7. append from the uploaded item, keeping GlobalIDs
+    8. check the count and schema against the manifest
 
-Nothing is deleted until the replacement is in hand, proven intact, proven to
-fit, and accepted by the server. The failure this refuses to allow is a
-problem discovered after the layer is already empty.
+Nothing is deleted until the replacement file is on hand, proven intact,
+known to fit the layer, and accepted by ArcGIS Online. The goal is that no
+problem is found only after the layer is already empty.
 
-Steps 3 and 5 were moved in front of the delete on 2026-09-08, and both are
-about ordering rather than about new checks (DESIGN.md 11.1).
+A RESTORE PUTS BACK THE DATA, NOT THE SCHEMA. `append` writes into the
+layer's existing fields. Delete-and-append is used because it keeps the item
+itself: its ID, service URL, sharing, symbology, subtypes and templates,
+which QuickWins and the staging script depend on. But it also means that a
+field deleted from the layer stays deleted, and its values are not restored,
+even though the run reports success. The values are still in the artifact:
+add the field back, then restore, and it is filled again. Step 3 stops the
+restore if this would happen.
 
-A RESTORE RETURNS THE DATA, NOT THE SCHEMA - measured 2026-09-03. `append`
-writes into the layer's existing schema, and delete-and-append was chosen
-precisely because it preserves the item: its ID, service URL, sharing,
-symbology, subtypes and templates, which is what QuickWins and the staging
-script depend on. An operation cannot both leave the item exactly as it is
-and rewrite its structure. So a field dropped from the layer stays dropped
-and its column comes back empty, and the run reports success. The values are
-not lost - re-add the field, then restore, and the artifact repopulates it -
-which makes a restore after a schema change a TWO-STEP operation, and step 3
-is what stops somebody doing only the second half.
+THE UPLOAD HAPPENS BEFORE THE DELETE. The upload is needed anyway, so doing
+it first costs nothing. If the upload fails (for example because a newer
+arcgis version has changed how uploads work), the layer still has all its
+data.
 
-THE UPLOAD HAPPENS BEFORE THE DELETE, and it costs nothing but ordering
-because the upload happens either way. It extends the principle already
-behind the checksum verification from "the file is intact" to "the server has
-accepted it and this API path still works" - which matters because this tool
-is written to be run at an unknown future date, quite possibly from an ArcGIS
-Pro conda environment that upgrades on its own schedule.
+IT READS NOTHING FROM config.yml. The target layer and the artifact are
+always given as arguments, with no defaults, so a tool that can delete every
+feature in a layer is never pointed at one by a settings file.
 
-WHY IT READS NOTHING FROM config.yml. Every other module in this repository
-is told what to touch by that file. This one is told by its arguments, every
-time, because a tool that can delete 142,000 features must not be aimable by
-a file somebody edited last month. There is no default target and no default
-artifact.
+IT USES ITS OWN CREDENTIALS: AGO_USERNAME_RESTORE and AGO_PASSWORD_RESTORE.
+It does not read the pipeline's AGO_USERNAME_WINS / AGO_PASSWORD_WINS, so a
+terminal set up to run a backup cannot run a restore by accident.
 
-WHY THE CREDENTIALS HAVE THEIR OWN VARIABLE NAMES. It authenticates with
-AGO_USERNAME_RESTORE and AGO_PASSWORD_RESTORE and with nothing else. The
-pipeline's own AGO_USERNAME_WINS / AGO_PASSWORD_WINS are deliberately not
-read, so a shell set up to run a backup cannot run a restore by accident.
-Restoring takes a separate, deliberate act of putting credentials somewhere
-they are not otherwise kept.
+IT HAS NO OBJECT STORAGE CREDENTIALS. It works from a local file that the
+operator has downloaded first. So it cannot delete a backup either, only
+the layer it was pointed at.
 
-WHY IT HOLDS NO STORAGE CREDENTIALS. It takes a local file. The operator
-downloads the artifact from object storage first, as a separate step they can
-see. That way this script cannot delete a backup either - only the layer it
-was explicitly pointed at.
+THE PRODUCTION LAYERS ARE PROTECTED, NOT FORBIDDEN. The two live item IDs are
+listed below and refused before anything else happens, unless the operator
+passes --production, names who approved the restore with --approved-by, and
+types the layer name back when asked.
 
-THE PRODUCTION ITEMS ARE FENCED, NOT FORBIDDEN. The two live item IDs are
-hard-coded below and refused before any other argument is read. Restoring one
-of them is a real operation this tool exists to support, so the refusal lifts
-- but only for somebody who passes --production, names who approved it, and
-types the layer name back. DESIGN.md 7.8.4 originally specified an outright
-refusal, which was right while the only conceivable use was a drill; the
-reversal and its reasoning are recorded there.
-
-Needs the arcgis package, already in requirements.txt.
+Needs the arcgis package, which is in requirements.txt.
 """
 
 import argparse
@@ -92,40 +75,37 @@ from arcgis.gis import GIS, ItemProperties, ItemTypeEnum
 
 logger = logging.getLogger("restore")
 
-# The live items, hard-coded so that knowing which layers are production is a
-# property of this file rather than of whatever configuration it was handed.
-# They are already public in config.yml, so naming them here publishes
-# nothing new.
+# The live production items. Listed in this file, not read from a config
+# file, so the protection cannot be removed by editing settings. (The IDs are
+# also in config.yml, which is public.)
 PRODUCTION_ITEMS = {
     "a938dd3fcafa4b98baee3fcb5ab59fe8": "WATER_LICENSED_WORKS_LINES",
     "848f3c3900da4b1b907a415154a53042": "WATER_LICENSED_WORKS_POINTS",
 }
 
-# Deliberately not AGO_USERNAME_WINS / AGO_PASSWORD_WINS. See the docstring.
+# Not AGO_USERNAME_WINS / AGO_PASSWORD_WINS. See the module docstring.
 USERNAME_VARIABLE = "AGO_USERNAME_RESTORE"
 PASSWORD_VARIABLE = "AGO_PASSWORD_RESTORE"
 
 DEFAULT_PORTAL = "https://governmentofbc.maps.arcgis.com"
 
-# A file geodatabase inside a zip, which is what item.export() produces and
-# what backup.py stores. The append operation is told this format explicitly;
-# it has no way to work it out.
+# A zipped File Geodatabase, which is what backup.py stores. append() must be
+# told the format; it cannot work it out.
 UPLOAD_FORMAT = "filegdb"
 
-# The item type of the thing being uploaded, for Folder.add. Separate from
-# UPLOAD_FORMAT above, which is what append() is told to read - the two name
-# the same file to two different APIs and neither accepts the other's word.
+# The item type for Folder.add. This is a different setting from
+# UPLOAD_FORMAT: the two APIs describe the same file with different values.
 UPLOAD_ITEM_TYPE = ItemTypeEnum.FILE_GEODATABASE
 
-# The temporary uploaded item is deleted in a finally block, but a run killed
-# between the upload and the delete leaves one behind. The prefix is what
-# makes it findable and obviously ours.
+# The temporary uploaded item is always deleted at the end, but if the run
+# is killed part way it can be left behind. This title prefix makes it easy
+# to find and recognise.
 UPLOAD_TITLE_PREFIX = "RESTORE_SOURCE_"
 
 
 def sha256_of_file(path):
-    """The checksum the manifest records, computed the same way backup.py
-    computed it. Read in blocks because these artifacts are tens of MB."""
+    """SHA-256 of the file, computed the same way backup.py does. Read in
+    blocks so the whole file is never held in memory."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -136,14 +116,12 @@ def sha256_of_file(path):
 def schema_fingerprint(layer_properties):
     """A comparable summary of one layer's schema.
 
-    THIS IS A COPY OF status.schema_fingerprint AND THE COPY IS DELIBERATE.
-    This module imports nothing from the repository, so that a restore can be
-    run from a directory holding only this file and an artifact, and so that
-    no future edit can make a pipeline module depend on it. The duplication is
-    load-bearing - the manifest's fingerprint was written by that function and
-    is compared against this one - so it is held by a test rather than by good
-    intentions: tests/test_restore.py asserts the two agree on the same input.
-    Change one and the test fails.
+    A COPY OF status.schema_fingerprint, ON PURPOSE. This file imports
+    nothing from the rest of the repository, so a restore can be run from a
+    folder that holds only this file and the artifact. The manifest's
+    fingerprint was made by status.schema_fingerprint and is compared with
+    the result of this one, so the two must stay identical.
+    tests/test_restore.py checks that they give the same result.
     """
     fields = [
         {"name": field["name"], "type": field["type"]}
@@ -170,23 +148,23 @@ def schema_fingerprint(layer_properties):
 
 
 # ---------------------------------------------------------------------------
-# The interlocks
+# Safety checks
 #
-# Everything here is a pure function of its arguments, so tests/test_restore.py
-# can exercise every refusal without a network, a credential or a layer.
+# These only use their arguments (no network, no credentials, no layer), so
+# tests/test_restore.py can test every refusal.
 # ---------------------------------------------------------------------------
 
 
 def check_target_allowed(item_id, production, approved_by):
-    """Refuse a production item unless the run is explicitly unlocked.
+    """Refuse a production item unless --production and --approved-by are
+    given.
 
-    Called before credentials are read and before anything is opened, so the
-    refusal cannot depend on being signed in or on the artifact being valid.
+    Called first, before credentials are read or anything is opened.
 
-    A restore of the live layers is a real operation and this tool exists to
-    support it. What the unlock buys is that it cannot happen by mistyping an
-    item ID or by pasting the wrong line from a runbook: it takes a flag, a
-    named approver, and typing the layer name back (confirmation_phrase).
+    Restoring a live layer is allowed, but it cannot happen through a typo
+    in an item ID or a wrong line copied from the instructions: it needs the
+    --production flag, a named approver, and typing the layer name back
+    (see confirmation_phrase).
     """
     name = PRODUCTION_ITEMS.get(item_id)
     if name is None:
@@ -213,10 +191,10 @@ def check_target_allowed(item_id, production, approved_by):
 def confirmation_phrase(item_id, production):
     """What the operator has to type to proceed.
 
-    The item ID for a test copy, and the layer name for a production layer.
-    Two different phrases on purpose: a person who has restored a test copy a
-    dozen times has learned to type an item ID without reading, and the one
-    run where that matters is the one where the phrase is different.
+    The item ID for a test copy, and "RESTORE <layer name>" for a production
+    layer. The phrases are different on purpose: someone used to restoring
+    test copies may type an item ID without thinking, and a different phrase
+    makes them stop and read.
     """
     if item_id in PRODUCTION_ITEMS and production:
         return f"RESTORE {PRODUCTION_ITEMS[item_id]}"
@@ -226,10 +204,9 @@ def confirmation_phrase(item_id, production):
 def manifest_entry_for(manifest, artifact_name):
     """The manifest's record of one artifact, found by file name.
 
-    The name is the link between the two: backup.py writes one manifest
-    covering both layers, each entry carrying the name of its own zip. Looking
-    the entry up by artifact rather than by layer key means the operator never
-    has to say which layer they are restoring - the file they passed says it.
+    backup.py writes one manifest for both layers, and each entry names its
+    zip file. Finding the entry by file name means the operator does not
+    have to say which layer the file is for.
     """
     layers = manifest.get("layers") or {}
     for layer_key, entry in layers.items():
@@ -248,13 +225,11 @@ def manifest_entry_for(manifest, artifact_name):
 
 def verify_artifact(fgdb_path, entry):
     """Prove the artifact is the one the manifest describes, before anything
-    is destroyed.
+    is deleted.
 
-    A checksum mismatch means the file was truncated, modified, or came from a
-    different set - and any of those makes it the wrong thing to rebuild a
-    layer from. There is no --force for this. If the artifact cannot be
-    trusted, the correct next step is to fetch another copy, not to empty a
-    layer and hope.
+    A checksum mismatch means the file is incomplete, has been changed, or
+    comes from a different backup set. There is no option to skip this
+    check. If it fails, download the artifact again.
     """
     expected = entry.get("sha256")
     if not expected:
@@ -280,10 +255,10 @@ def verify_artifact(fgdb_path, entry):
 def compare_schema(current, expected):
     """Differences between two schema fingerprints, as readable lines.
 
-    Reported rather than enforced. A restore that leaves the schema slightly
-    different is something a person needs to see and judge; refusing to finish
-    at that point would leave the layer empty, which is worse than any schema
-    difference.
+    Used after the restore, so differences are reported, not enforced:
+    stopping at that point would leave the layer empty, which is worse than
+    any schema difference. check_schema_fits does the check that can stop a
+    restore, before anything is deleted.
     """
     differences = []
 
@@ -311,15 +286,14 @@ def compare_schema(current, expected):
 def fields_the_layer_is_missing(current, expected):
     """Fields the artifact carries that the target layer no longer has.
 
-    The one schema difference that silently loses data. `append` writes into
-    the layer's existing schema, so a dropped field stays dropped, its column
-    comes back empty, and the run reports success - measured on 2026-09-03,
-    when drill scenario 6b deleted TWRK_TAG and the restore put all 53,993
-    features back without it (DESIGN.md 11.1).
+    This is the one schema difference that loses data without any error.
+    `append` writes into the layer's existing fields, so a deleted field
+    stays deleted and its values are not restored, while the run reports
+    success. This was confirmed on a test copy.
 
-    Separated from compare_schema because the two are asked at different
-    moments for different reasons. compare_schema runs afterwards and reports
-    everything; this runs before the delete and decides whether to stop.
+    Separate from compare_schema because it runs at a different time: this
+    runs before the delete and decides whether to stop; compare_schema runs
+    afterwards and reports everything.
     """
     current_fields = {field["name"] for field in current["fields"]}
     return sorted(
@@ -329,21 +303,14 @@ def fields_the_layer_is_missing(current, expected):
 
 
 def check_schema_fits(current, expected, accepted):
-    """Refuse, before anything is destroyed, if the artifact will not fit.
+    """Stop before anything is deleted if the artifact will not fit the layer.
 
-    Everything needed has been available all along - the manifest carries the
-    fingerprint and describe_layer already reads the layer's fields - and the
-    comparison was simply happening after the append, when the layer had
-    already been emptied and refilled and the answer could change nothing.
-    Moving it in front of the delete is the same argument that already puts
-    the checksum verification first: destroy nothing until the replacement is
-    known to fit. DESIGN.md 11.1.
+    If the layer is missing fields that the artifact has, the restore stops
+    unless --accept-schema-difference was given. Restoring without those
+    fields can be the right choice, but it has to be a conscious one.
 
-    An acknowledgement rather than an outright refusal, because restoring
-    into a layer with a field missing is a legitimate thing to do on purpose -
-    it just has to be on purpose. The prerequisite nobody had written down is
-    that a restore following a schema change is a TWO-STEP operation: re-add
-    the field, then restore, and the artifact repopulates it.
+    Usually the answer is a two-step restore: add the missing field back to
+    the layer, then restore, and the artifact fills it again.
     """
     if not expected:
         logger.warning(
@@ -388,9 +355,9 @@ def check_schema_fits(current, expected, accepted):
 def connect_to_agol(portal):
     """Authenticate with the restore-only credentials.
 
-    Missing variables are a hard stop with the names in the message, because
-    the alternative - an anonymous connection - fails later with something
-    that reads like a permissions problem.
+    Stops with a clear message if either variable is missing. Otherwise the
+    arcgis package would connect anonymously, and the later error would look
+    like a permissions problem.
     """
     username = os.getenv(USERNAME_VARIABLE)
     password = os.getenv(PASSWORD_VARIABLE)
@@ -423,11 +390,10 @@ def open_layer(gis, item_id, layer_index):
 
 
 def describe_layer(layer):
-    """What is about to be destroyed, read live.
+    """What the layer holds now, which is about to be replaced.
 
-    Live rather than from the cached properties: infoInEstimates declares the
-    layer's own count an estimate, and an estimate is not good enough to put
-    in front of somebody deciding whether to empty a layer.
+    The count is a live query, not the cached layer property, which the
+    service marks as an estimate.
     """
     return {
         "feature_count": layer.query(where="1=1", return_count_only=True),
@@ -440,16 +406,16 @@ def describe_layer(layer):
 def delete_all_features(layer, chunk_size):
     """Empty the layer, in one call if the service will take it.
 
-    truncate is unavailable on these services because sync is enabled
-    (DESIGN.md 11.1), so this is delete_features with a where clause that
-    matches everything. At 54,000 and 142,000 features that is a bulk
-    operation that may run long or time out, which is exactly what the restore
-    drill was run to find out - and why the chunked path below exists.
+    truncate is not available on these services because sync is enabled, so
+    this uses delete_features with a where clause that matches everything.
+    On a test copy of the points layer (about 54,000 features) the single
+    call took six seconds. It has not been tried at the size of the lines
+    layer (about 142,000), so if it fails or times out, the chunked fallback
+    below takes over. That fallback has not yet been needed in practice.
 
-    return_delete_results is off: it would return one row per deleted feature,
-    so a successful delete would come back as a 142,000-element list nobody
-    reads. The count is re-queried afterwards instead, which is a better proof
-    anyway - it asks the service what is there rather than what it says it did.
+    return_delete_results is off: it would return one row per deleted
+    feature. Instead the count is queried again afterwards, which checks
+    what is actually left in the layer.
     """
     started = time.time()
     try:
@@ -476,19 +442,15 @@ def delete_all_features(layer, chunk_size):
 
 
 def delete_in_chunks(layer, chunk_size):
-    """Delete a batch of OBJECTIDs at a time when the bulk call will not go
-    through.
+    """Delete a batch of OBJECTIDs at a time, when the single delete call
+    fails.
 
-    The IDs are listed explicitly rather than expressed as a range. A range
-    would be shorter to read, but it would depend on the service returning
-    the IDs in order - and if it did not, 'OBJECTID between the smallest and
-    largest of this batch' could quietly cover the whole layer, which is the
-    single call that has just failed. Listing them says exactly what is being
-    deleted.
+    The IDs are listed one by one rather than as a range ("OBJECTID between
+    X and Y"). A range could cover far more features than intended if the
+    IDs are not in order; a list deletes exactly those features.
 
-    The guard at the end is the important part: if a call reports success and
-    the count has not moved, this stops rather than looping forever against a
-    service that is accepting the request and doing nothing with it.
+    If a call reports success but the count does not go down, this stops
+    rather than looping forever.
     """
     while True:
         before = layer.query(where="1=1", return_count_only=True)
@@ -523,27 +485,20 @@ def delete_in_chunks(layer, chunk_size):
 
 
 def upload_artifact(gis, fgdb_path):
-    """Put the artifact on the server as a temporary item, and return it.
+    """Upload the artifact to ArcGIS Online as a temporary item, and return
+    the item.
 
-    BEFORE THE DELETE, WHICH IS THE WHOLE REASON THIS IS ITS OWN FUNCTION.
-    The append operation reads its source from an item, so this upload
-    happens either way; doing it first costs only ordering and turns a
-    failure here from "the layer is empty and the restore cannot proceed"
-    into "nothing has been touched". The tool already refuses to delete until
-    the artifact's checksum is verified, on the principle that nothing is
-    destroyed until the replacement is proven - this extends that from the
-    file being intact to the server having accepted it. DESIGN.md 11.1.
+    This runs BEFORE the delete. append() reads its data from an uploaded
+    item, so the upload is needed anyway. Doing it first means that if the
+    upload fails, the layer has not been touched.
 
-    Folder.add rather than gis.content.add. The latter warns as deprecated at
-    arcgis 2.3.0 and is REMOVED at 3.0.0. This repository pins 2.4.3 so
-    nothing breaks today, but this tool is written to be run by somebody else
-    at an unknown future date, quite possibly from an ArcGIS Pro conda
-    environment that upgrades on its own schedule - and on a newer arcgis the
-    old call would have emptied the layer, failed here, and never reached the
-    append. Discovered on the one day it is needed.
+    Uses Folder.add rather than gis.content.add, which is deprecated in
+    arcgis 2.3.0 and removed in 3.0.0. This repository pins 2.4.3, but this
+    tool may be run later from an ArcGIS Pro environment with a newer
+    arcgis version.
 
-    The temporary item is the only thing this tool creates anywhere. The
-    caller deletes it.
+    The temporary item is the only thing this tool creates. The caller
+    deletes it at the end.
     """
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     logger.info("Uploading %s to ArcGIS Online as a temporary item", fgdb_path.name)
@@ -571,13 +526,12 @@ def upload_artifact(gis, fgdb_path):
 def append_uploaded(layer, upload, feature_class, preserve_globalids):
     """Append the already-uploaded artifact into the empty layer.
 
-    ON preserve_globalids: DESIGN.md 11.1 records the restore path as
-    append(preserveGlobalIds=True). That is the REST parameter name; the
-    arcgis package exposes it on FeatureLayer.append as use_globalids, and the
-    two are documented differently enough that whether GlobalIDs actually
-    survive is a question for the restore drill to answer rather than for this
-    comment to assert. The drill records what was observed. Nothing in this
-    project currently depends on GlobalIDs either way.
+    preserve_globalids asks the service to keep the GlobalIDs from the
+    artifact. The REST API calls this preserveGlobalIds; the arcgis package
+    calls it use_globalids. Whether the service actually keeps them has not
+    been confirmed. Nothing in this project depends on GlobalIDs.
+
+    OBJECTIDs are NOT kept: the restored features get new OBJECTIDs.
     """
     started = time.time()
     logger.info("Appending from '%s'", feature_class)
@@ -592,11 +546,10 @@ def append_uploaded(layer, upload, feature_class, preserve_globalids):
 
 
 def delete_upload(upload):
-    """Tidy the temporary item away, and never fail the run for it.
+    """Delete the temporary uploaded item. Never fails the run.
 
-    An orphaned upload in somebody's content folder is tidy-up rather than
-    damage, and by the time this runs the restore has either succeeded or
-    failed on its own merits. Said loudly enough to be tidied.
+    A leftover item is clutter, not damage. If it cannot be deleted, a
+    warning says so, so someone can delete it by hand.
     """
     try:
         upload.delete()
@@ -612,10 +565,9 @@ def delete_upload(upload):
 def verify_restore(layer, entry):
     """Check the layer against what the manifest says the artifact held.
 
-    Every line of this is reported rather than raised. By the time it runs the
-    data is already back; a mismatch is something a person has to look at, and
-    exiting non-zero without saying what matched would be less useful than
-    saying it plainly.
+    Differences are returned as a list, not raised as errors. By the time
+    this runs the data is already back, so a difference is something for a
+    person to look at. The extent is logged for information only.
     """
     findings = []
 
@@ -724,8 +676,8 @@ def parse_arguments(argv):
 def confirm(phrase):
     """Block until the operator types the phrase back, or refuse.
 
-    Deliberately not a y/n. The phrase names the thing being restored, so
-    answering it requires having read which layer this run is about.
+    Not a simple y/n. The phrase names what is being restored, so the
+    operator has to read which layer this run is about.
     """
     print(f"\nType {phrase} to proceed, or anything else to stop: ", end="", flush=True)
     try:
@@ -747,9 +699,7 @@ def main(argv=None):
     logging.getLogger("arcgis").setLevel(logging.WARNING)
 
     try:
-        # First, before credentials, before the artifact, before anything is
-        # opened. A refusal must not depend on the rest of the run being
-        # sound.
+        # First, before credentials are read or anything is opened.
         check_target_allowed(arguments.item_id, arguments.production, arguments.approved_by)
 
         fgdb_path = Path(arguments.fgdb)
@@ -808,10 +758,8 @@ def main(argv=None):
         if arguments.production:
             logger.info("  PRODUCTION    approved by %s", arguments.approved_by)
 
-        # Before the confirmation as well as before the delete, so that a run
-        # that cannot work says so without asking somebody to type a phrase
-        # first. It raises, and every raise in this file reaches the operator
-        # as an instruction rather than as an error.
+        # Before the confirmation as well as before the delete, so a restore
+        # that cannot work says so straight away.
         check_schema_fits(
             current["schema"], entry.get("schema_fingerprint"),
             arguments.accept_schema_difference,
@@ -832,11 +780,7 @@ def main(argv=None):
         started = time.time()
         delete_seconds = 0.0
 
-        # The upload comes first, and this is the ordering DESIGN.md 11.1
-        # asks for. It happens either way, so putting it in front of the
-        # delete costs nothing - and a failure here, whether the file is
-        # rejected or the upload API has changed under a newer arcgis, now
-        # leaves a layer that still holds its data.
+        # Upload first. If it fails, the layer still has all its data.
         upload = upload_artifact(gis, fgdb_path)
         try:
             if arguments.append_only:
@@ -851,10 +795,9 @@ def main(argv=None):
                     preserve_globalids=not arguments.no_preserve_globalids,
                 )
             except Exception:
-                # The dangerous window, and the one moment this tool must be
-                # loudest: the layer has been emptied and the replacement did
-                # not go in. Say what state it is in and exactly how to retry,
-                # because whoever is reading this is having a bad afternoon.
+                # The most serious failure: the layer has been emptied and the
+                # data did not go back in. Say clearly what state it is in
+                # and how to retry.
                 logger.error(
                     "THE APPEND FAILED AND THE LAYER IS EMPTY. The artifact is "
                     "intact at %s. Retry the append alone with the same command "
@@ -866,11 +809,10 @@ def main(argv=None):
 
         logger.info("Append finished in %.1f minutes", append_seconds / 60)
 
-        # Re-opened rather than reused. A FeatureLayer caches the properties
-        # it was built with, so the extent and the schema read off the object
-        # that has just been emptied and refilled would be the ones from
-        # before the restore - a well-formed wrong answer of exactly the kind
-        # DESIGN.md 12 catalogues, and it would be reported as a verification.
+        # Open the layer again rather than reusing the old object. A
+        # FeatureLayer keeps the properties it had when it was opened, so the
+        # old object would still show the schema and extent from before the
+        # restore.
         _, refreshed = open_layer(gis, arguments.item_id, arguments.layer_index)
         findings = verify_restore(refreshed, entry)
         total = time.time() - started
@@ -887,16 +829,13 @@ def main(argv=None):
         return 0
 
     except ValueError as refusal:
-        # Every deliberate stop in this file raises ValueError with a message
-        # written for the person reading it, so naming the type on the way out
-        # would add a word that means nothing to them and slightly undermines
-        # a message that is meant to be read as an instruction.
+        # Every planned stop in this file raises ValueError with a message
+        # written for the operator, so only the message is shown.
         logger.error("%s", refusal)
         return 1
     except Exception as exc:
-        # Anything unforeseen. A traceback is not what somebody restoring a
-        # layer under pressure should be reading, but the type is the only
-        # clue there is, so it stays.
+        # Any other error: show its type and message, without a full
+        # traceback.
         logger.error("%s: %s", type(exc).__name__, exc)
         return 1
 

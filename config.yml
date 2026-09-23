@@ -4,13 +4,16 @@
 #   AGO_USERNAME_WINS, AGO_PASSWORD_WINS
 #   S3_NRS_ENDPOINT, S3_GSS_GEODRIVE_KEY_ID, S3_GSS_GEODRIVE_SECRET_KEY
 #
-# Never put credentials in this file.
+# Never put credentials or email addresses in this file. It is public.
+#
+# Changes to this file reach the Jenkins notification job automatically, via
+# the "Publish notify code" workflow, when they are pushed to main.
 
 
-# Everything is stored and compared in UTC. This zone is used only where a
-# local calendar boundary decides an outcome: which month a backup counts
-# towards for promotion, the date stamp on a prefix, and the expected-slot
-# arithmetic in the notify job.
+# Everything is stored and compared in UTC. This timezone is only used where
+# the local date matters: which month a backup counts towards for promotion,
+# the date in a backup folder or metrics file name, and the notification
+# job's schedule checks.
 timezone: America/Vancouver
 
 
@@ -19,7 +22,7 @@ agol:
 
 
 # The two hosted feature layers being protected.
-# Note the field lists differ - points has no DISPLAY_COLOUR.
+# Their field lists differ - points has no DISPLAY_COLOUR.
 layers:
 
   lines:
@@ -27,15 +30,12 @@ layers:
     layer_index: 0
     name: WATER_LICENSED_WORKS_LINES
     geometry: polyline
-    # Shape__Length exists on lines only, so the total-length metric
-    # is collected for this layer and skipped for points.
+    # Shape__Length exists on lines only, so total length is measured for
+    # this layer and not for points.
     has_length_field: true
-    # Fields watched for values going missing. Renamed from
-    # null_check_fields on 2026-09-08, when the query behind it started
-    # counting blank strings as well as nulls - on these services the
-    # blank string is how a missing value is usually stored, and the old
-    # name is what made that easy to miss. See the missing_rate note in
-    # the thresholds block below.
+    # Fields checked for missing values. "Missing" means NULL or an empty
+    # string - on these layers an empty string is the usual way a value is
+    # left blank.
     missing_check_fields:
       - TWRK_TAG
       - FEATURE_CODE
@@ -56,211 +56,178 @@ layers:
 
 storage:
   bucket: gssgeodrive
-  # The bucket is shared with other GSS
-  # projects, so everything this project reads, writes, lists or deletes
-  # lives under this prefix and nothing may construct a key outside it.
+  # The bucket is shared with other GSS projects, so everything this project
+  # reads, writes, lists or deletes is under this prefix.
   prefix: authorizations/backups/water_licensed_works/
 
-  # Sub-prefixes, appended to the above.
+  # Folders inside the prefix.
   paths:
     rotating: rotating/
     monthly: monthly/
     yearly: yearly/
     metrics: metrics/
     status: status/
-    # Only jenkins/notify.py reads or writes under here, and the only object
-    # it holds is that job's deduplication state - what it last sent mail
-    # about, so that an hourly poll produces occasional email rather than
-    # hourly email. It is not a backup and nothing restores from it; losing it
-    # costs one duplicate alert. Kept as a sibling of the tiers rather than
-    # inside one so that nobody looking for a restore point finds it.
+    # Used only by jenkins/notify.py, for its record of which alerts it has
+    # already sent (so an hourly job does not send hourly emails). It is not
+    # a backup. Losing it only means one repeated alert.
     notify: notify/
 
-    # The notification job's own code, published here by
-    # publish_notify_code.py on every push to main and downloaded by that job
-    # at the start of every build. It is here because the Jenkins agents that
-    # run it cannot reach github.com and can reach object storage, so the
-    # bucket carries the code to them. Two files and a manifest; not a backup,
-    # and nothing restores from it.
+    # The notification job's code (notify.py and config.yml plus a
+    # manifest), uploaded by publish_notify_code.py on every push to main and
+    # downloaded by the Jenkins job at the start of every build. The Jenkins
+    # agents cannot reach github.com, but can reach object storage. Not a
+    # backup.
     code: code/
 
 
 backup:
-  # item.export() is asynchronous - it queues a job on AGOL and returns.
-  # Poll until the export item is ready, then give up rather than hanging
-  # a scheduled run indefinitely. A timeout is SYSTEM_FAIL, not DATA_FAIL.
+  # item.export() only starts an export on ArcGIS Online. The backup checks
+  # regularly until the export is ready, and gives up after this long. A
+  # timeout is reported as SYSTEM_FAIL, not DATA_FAIL.
   #
-  # Measured, not guessed. Two real exports on 2026-08-14:
+  # Based on two real exports on 2026-08-14:
   #   points  53,987 features,  7.2 MB service -> 54.5 min, 3.0 MB zip
   #   lines  142,523 features, 39.3 MB service -> 22.6 min, 14.5 MB zip
   #
-  # The larger layer was the faster one, so the wait is AGOL queue time and
-  # not data volume. That means the spread is the thing to size for, not the
-  # average: 90 minutes is a little under twice the worst run observed.
-  # Raise it if a real run ever times out - a slow export is not a fault,
-  # and failing a backup that would have succeeded is the worse outcome.
+  # The larger layer was the faster one: the wait is mostly ArcGIS Online's
+  # queue, not the data size. 90 minutes is a little under twice the slowest
+  # export seen. If a real run times out, raise this - a slow export is not a
+  # fault, and failing a backup that would have worked is the worse outcome.
   export_timeout_minutes: 90
 
-  # At tens of minutes per export, polling every 15 seconds was hundreds of
-  # pointless calls per run.
+  # How often to check whether the export is ready.
   export_poll_seconds: 60
 
-  # Artifact validation, run before anything is uploaded. DESIGN.md 6.5.
-  # This proves the downloaded file is intact. It does NOT prove the data
-  # inside it is good - that is the check job's role, and the reason
-  # promotion additionally requires a PASS.
+  # Checks on the downloaded file before anything is uploaded. They prove the
+  # file is complete. They do NOT prove the data inside is good - that is the
+  # check job's role, and why monthly promotion also looks at the check
+  # result.
   validation:
     require_nonzero: true
-    # The count inside the exported FGDB is compared against a live count
-    # taken at export time. A small difference is legitimate - an edit can
-    # land while the export is running. A large one means the artifact is
-    # not a faithful snapshot and the run fails.
-    count_tolerance_percent: 1   # PLACEHOLDER
+    # The feature count in the exported file is compared with a live count
+    # taken just before the export. A small difference is normal, because
+    # people can edit while the export runs. A larger one means the file is
+    # not a true copy, and the run fails.
+    count_tolerance_percent: 1
 
 
 retention:
-  # Mon/Wed/Fri snapshots. Raised above the 3 in the client's document
-  # because 3 sets do not survive a week of no response: a Tuesday
-  # incident leaves every rotating copy bad by the following Monday.
-  # At roughly 8 MB per set the cost of a longer window is nil.
+  # Backups run Mon/Wed/Fri, so 8 rotating sets is about two and a half weeks.
+  # This is more than the 3 first asked for: with only 3, a problem on a
+  # Tuesday that nobody acted on would leave no good rotating copy by the
+  # following Monday. A set is about 8 MB, so keeping more costs very little.
   rotating_sets: 8
 
-  # Promoted from the first rotating set of the month whose paired
-  # check status was PASS. See the promotion section below.
+  # Copied from a rotating set once a month. See promotion below.
   monthly_sets: 12
 
-  # Promoted from the first monthly set of the year. Never pruned.
+  # Copied from the first monthly set of each year. null = never deleted.
   yearly_sets: null
 
-  # Metrics files are a few KB each, so history is cheap and useful.
+  # Metrics files are a few KB each, so a long history is cheap.
   metrics_days: 400
 
-  # Pruning is paused while the most recent check status is DATA_FAIL,
-  # so a live incident cannot quietly evict the last good copy while
-  # nobody is acting on the alert.
+  # While the most recent check is DATA_FAIL, old rotating sets are not
+  # deleted, so an open problem cannot cause the last good copies to be
+  # removed before anyone has acted on the alert.
   pause_prune_on_data_fail: true
-  # Hard ceiling so a long-unresolved failure cannot grow without limit.
+  # Upper limit on rotating sets while pruning is paused, so storage cannot
+  # grow without limit.
   rotating_sets_max: 20
-  # Escalate if pruning has been paused this long.
+  # Send an alert if pruning has been paused for this many days.
   paused_prune_alert_days: 7
 
 
 promotion:
-  # Which check outcomes make a rotating set eligible for the monthly tier.
+  # Which check results allow a rotating set to be copied to the monthly tier.
   #
-  # Some gate is needed. Artifact validation (zip opens, counts sane) proves
-  # the file is intact, NOT that the data is good - a faithful snapshot of
-  # corrupt data passes artifact validation cleanly. Without a gate a corrupt
-  # set can become the monthly anchor that the trend comparison is measured
-  # against for the rest of the month, so the reference for "normal" would
-  # itself be wrong.
+  # A valid backup file is not enough on its own: an exact copy of damaged
+  # data is still a valid file. And the monthly copy is also what the check
+  # job compares against for the rest of the month, so a bad one would make
+  # "normal" itself wrong.
   #
-  # But the gate was PASS only until 2026-08-19, and that was too tight.
-  # WARN is defined as below the action threshold - it routes to the
-  # developer alone precisely because it is not worth the client acting on -
-  # so treating it as unfit to archive contradicted what it means everywhere
-  # else. And the cost was real rather than theoretical: the feature_count
-  # rule compares against the 30-day median and the monthly anchor as well as
-  # yesterday, so one legitimate bulk load can hold a WARN for weeks. Every
-  # backup run in that window would have been refused promotion, and a data
-  # issue that nobody is scheduled to fix for a fortnight would have quietly
-  # cost the month its archive copy.
+  # WARN is allowed because a WARN is below the level that needs action. A
+  # single legitimate bulk load can keep the result at WARN for weeks (the
+  # count is compared with the 30-day median and the monthly copy), and
+  # refusing WARN would then cost the month its archive copy.
   #
-  # So: only a verdict that the data is actually wrong blocks the archive.
-  # DATA_FAIL is that verdict - a suspiciously low count, a map cell emptied,
-  # a schema change. Everything else is reported and blocks nothing, which is
-  # the same rule the validity findings follow (DESIGN.md 7.6.1).
+  # So only DATA_FAIL - a verdict that the data is actually wrong - blocks
+  # promotion. Validity findings (records outside BC, records with no
+  # geometry) never block it either.
   #
-  # SYSTEM_FAIL and BASELINE are absent for a different reason: neither is a
-  # verdict at all. One means the check could not run, the other that there
-  # was nothing to compare against. Both clear within a day or two and both
-  # raise their own alert, so neither has the weeks-long backlog problem the
-  # WARN change was made for. Add them here if a month is ever at risk of
-  # going unarchived because the check job was down for it.
+  # SYSTEM_FAIL and BASELINE are not included because neither is a verdict
+  # on the data: one means the check could not run, the other that there was
+  # nothing to compare against. Both clear within a day or two. Add them here
+  # only if a month is ever at risk of having no monthly copy because the
+  # check job was down.
   promote_on: [PASS, WARN]
-  # If no set is eligible yet, promotion retries on the next backup run.
-  # Alert if the month is this far in with nothing promoted.
+  # If no set qualifies yet, promotion is tried again on the next backup
+  # run. Send an alert if the month is this many days in with nothing
+  # promoted.
   no_candidate_alert_days: 10
 
 
 schedule:
-  # Used by the Jenkins notify job to decide whether a run is overdue.
-  # These must match the cron expressions in .github/workflows/.
+  # Used by the Jenkins notification job to decide whether a run is overdue.
+  # These must match the cron schedules in .github/workflows/.
   #
-  # These days are LOCAL, in the timezone at the top of this file, because
-  # that is what the expected-slot arithmetic needs. The workflow crons are
-  # UTC and their day-of-week list is deliberately one ahead:
+  # The days below are LOCAL days (timezone above). The workflow schedules
+  # are in UTC, so the backup's UTC days are one day ahead:
   #
   #   checks.yml   0 2 * * *         02:00 UTC daily       = 19:00 PDT / 18:00 PST
   #   backup.yml   0 4 * * 2,4,6     04:00 UTC Tue/Thu/Sat = 21:00 PDT / 20:00 PST
   #                                                          on Mon/Wed/Fri
   #
-  # 21:00 on a Vancouver Monday is already 04:00 Tuesday in UTC. The two are
-  # the same schedule written in two timezones - change them together, and
-  # keep the check slot ahead of the backup slot so that promotion can pair
-  # them by local date. The gap is two hours, which absorbs an Actions cron
-  # delay many times over for a six-minute check.
+  # 21:00 on a Vancouver Monday is already 04:00 Tuesday in UTC. They are the
+  # same schedule written two ways - change them together, and keep the
+  # check two hours before the backup, so monthly promotion can match a
+  # backup with that day's check.
   backup_days: [monday, wednesday, friday]
   checks_daily: true
 
-  # The UTC hour each cron fires at, taken straight from the workflow files
-  # above. The notify job reads these rather than a local hour, because the
-  # crons ARE in UTC: read that way the expected slot is exact all year, where
-  # a local hour would be an hour out for whichever half of the year is not
-  # the one it was written in. The local day filter above is then applied to
-  # the local weekday of each UTC instant, which reproduces the cron's
-  # one-day-ahead UTC day list without this being written down twice.
+  # The UTC hour each schedule runs at, copied from the workflow files. Used
+  # instead of a local hour because a local hour would be wrong for half of
+  # the year (daylight saving). The local days above are then applied to each
+  # UTC time.
   checks_cron_utc_hour: 2
   backup_cron_utc_hour: 4
 
-  # Staleness is measured from the EXPECTED SLOT, not as hours since
-  # the last run. Measuring hours-since would false-alarm every weekend,
-  # because the Friday-to-Monday backup gap is 72 hours by design.
-  # Rule: once an expected slot has passed, allow this much grace before
-  # treating a missing result as a failure.
+  # How long after its scheduled time a run may finish before the
+  # notification job reports that it did not run. Measured from the
+  # scheduled time, not from the last run: the Friday-to-Monday backup gap is
+  # 72 hours and would otherwise raise a false alarm every weekend.
   #
-  # The check grace was 2 until 2026-08-28, and it was sized against
-  # "Actions can start a cron late but never early" with no figure attached.
-  # There is a figure now: the check job ran 26-32 minutes late every day
-  # from 19 to 26 August, then 107 minutes, then 165. The 165 was 45 minutes
-  # past the grace, so a poll landed in the gap and reported a stopped
-  # pipeline for a run that was merely late and went on to PASS. Four hours
-  # covers what has actually been observed with headroom, and the cost is two
-  # more hours before a genuinely stopped daily job is reported - which on a
-  # job that runs in the evening and is read in the morning is no cost at all.
+  # GitHub Actions often starts scheduled runs late. The check job has
+  # started up to 165 minutes late, so 4 hours leaves room for that. The cost
+  # is only that a job that has really stopped is reported a little later.
   #
-  # Raise it again if Actions keeps slipping, but look at the local-midnight
-  # margin first: both jobs stamp their output with the LOCAL date, so a
-  # backup delayed past three hours files itself under the wrong day and
-  # stops pairing with the check that covered it. That breaks something;
-  # this only sends an email.
+  # If GitHub starts running the jobs even later, raising these only hides a
+  # bigger problem: both jobs name their output with the LOCAL date, so a
+  # backup that starts after local midnight (about three hours late) is filed
+  # under the next day and no longer matches that day's check.
   checks_grace_hours: 4
   backup_grace_hours: 6
 
 
 checks:
-  # Spatial bin distribution - the check that catches a localized deletion
-  # that feature count and extent both miss. DESIGN.md 7.2.1 and 7.2.2.
+  # The spatial grid: the check that catches a deletion in one area that the
+  # feature count and extent both miss.
   #
-  # Geohash binning was the original plan. It does not exist on these
-  # services: queryBins bins on numeric and date fields only, and although
-  # the layers advertise supportsLod with supportedLodTypes ['geohash'] they
-  # carry no lodInfos and reject every lod value. So the grid is ours - a
-  # fixed lattice of square cells over BC in BC Albers metres, with one
-  # returnCountOnly query per cell. Measured at 5.6 minutes for both layers.
+  # ArcGIS Online's own binning (geohash) does not work on these services,
+  # so the grid is built by checks.py: fixed square cells over BC in BC Albers
+  # metres, one count query per cell. About 5.6 minutes for both layers.
   #
   # DO NOT CHANGE THESE VALUES TO TUNE THE CHECK.
   #
-  # Bin counts are only comparable against bins of the same size in the same
-  # place. Changing the cell size or the origin silently invalidates every
-  # stored metrics file and restarts the 4-6 week baseline period. This is
-  # structural, not a threshold. Cell size can be aggregated upwards after
-  # the fact (four 50 km cells sum to one 100 km cell) but never split
-  # downwards, which is why 50 km is the stored resolution.
+  # Cell counts can only be compared with cells of the same size in the same
+  # place. Changing the cell size or position makes every stored metrics file
+  # incomparable and restarts the history. The thresholds for this check are
+  # further down (thresholds -> spatial_bins).
   spatial_grid:
-    # Anchored to a fixed envelope, deliberately NOT derived from the live
-    # data extent: the two bad point records (DESIGN.md 4) put the points
-    # extent 4,000 km west, which would generate a grid over the Pacific.
+    # A fixed rectangle, NOT the live data extent: a couple of bad point
+    # records 4,000 km west of BC would otherwise stretch the grid over the
+    # Pacific. It is 25 to 75 km larger than BC on every side, so it also
+    # defines "outside BC" for the validity finding.
     xmin: 200000
     ymin: 300000
     xmax: 1900000
@@ -268,112 +235,82 @@ checks:
     cell_size_metres: 50000
     wkid: 3005
 
-    # Known-answer guard, run every pass. The cell counts must add back up
-    # to the live feature count. Points partition the grid exactly, less
-    # anything outside it; a polyline crossing a cell boundary is counted in
-    # both cells, so lines run slightly over - measured at 0.51% over at
-    # this cell size. A discrepancy beyond this means the geometry filter is
-    # malformed and no number from the pass can be trusted. Fail the run
-    # rather than record it. DESIGN.md 12 explains why this matters.
+    # Sanity check, run on every pass: the cell counts must add up to the
+    # count for the whole rectangle. For points they match exactly. A line
+    # that crosses a cell edge is counted in both cells, so lines come out
+    # slightly higher (about 0.5% at this cell size). A bigger difference
+    # means the query is wrong, and the run fails rather than recording it.
     max_sum_overcount_percent: 2
 
-  # Rolling comparisons, in addition to the previous-day comparison.
+  # Comparisons made in addition to the previous check.
   trend_window_days: 30
   use_monthly_anchor: true
 
-  # How extent drift is measured: the largest displacement of any of the
-  # four bounding box corners, in metres, against the comparison run.
-  # Chosen over area or diagonal change because it catches both a
-  # translated extent and an expanded one, and is easy to reason about
-  # when reading an alert.
+  # How extent drift is measured: the largest movement of any of the four
+  # corners of the bounding box, in metres. It catches an extent that has
+  # moved as well as one that has grown, and is easy to understand in an
+  # alert.
   extent_drift_method: max_corner_displacement
 
 
 # ---------------------------------------------------------------------------
 # THRESHOLDS - PER LAYER
 #
-# Every value below except the schema rule is a PLACEHOLDER.
-# They are replaced with values derived from the 4-6 week baseline period.
-# Do not treat these as tuned. See DESIGN.md section 7.4.
+# These values have been in use since August 2026 and have worked well so
+# far. feature_count.decrease was set from measurement (see its comment), and
+# the schema rule is not a threshold (any change counts). If a rule alerts
+# too often on normal editing, or misses a real problem, adjust it here and
+# write the reason next to the new value. The metrics files under metrics/
+# hold the history to base a change on.
 #
-# Thresholds are per-layer because the layers behave differently: lines
-# has a total_length metric that points does not, and edit volumes and
-# volatility will diverge once baselined.
+# Thresholds are per layer because the layers differ: lines has a
+# total_length measurement that points does not, and their edit patterns
+# differ.
 #
-# fail_when: both  -> percent AND absolute must both be exceeded
+# severity: FAIL -> the run is DATA_FAIL (alert, pauses pruning, blocks
+#                   monthly promotion)
+# severity: WARN -> the run is WARN (alert only, blocks nothing)
+#
+# fail_when: both  -> the percent AND the absolute limit must both be exceeded
 # fail_when: any   -> either one is enough
 #
 # missing_rate.increase_percent is in percentage POINTS, not a relative
 # change. A field going from 0.1% missing to 5.1% missing has risen by 5.0.
 #
-# missing_rate WAS null_rate, AND ITS BASELINE MOVED ON 2026-09-08.
-# The query behind it asked `<field> IS NULL` and nothing else, while the
-# dominant representation of a missing value on these services is the
-# empty string. Measured: points TWRK_TAG reported 9.25% against 49.99%
-# actually missing, and lines TWRK_TAG 4.89% against 39.84%. Drill
-# scenario 7 blanked 3,068 works tags with ArcGIS Pro's Calculate Field -
-# which writes an empty string - and the metric moved by zero, so the
-# rule was blind to the failed field calculation it exists to catch.
+# NOTE ON THE METRICS HISTORY: until 2026-09-08 the "missing values" metric
+# counted NULL only, and was called null_rates_percent. From 2026-09-08 it
+# counts NULL or empty string and is called missing_rates_percent. The
+# numbers before and after that date mean different things and should not
+# be compared. (Because the name changed, the check never compares across
+# the two.)
 #
-# The consequence for anyone reading the history: THE TREND COMPARISON
-# DOES NOT CROSS 2026-09-08. Every metrics file written before that date
-# carries the old meaning of missing_counts and missing_rates_percent, so
-# comparing one against a later file measures the change of definition
-# and not a change in the data. Same class of break as altering the
-# spatial grid, and it is recorded here for the same reason.
-#
-# The first run after the change was expected to jump about forty points
-# on points TWRK_TAG and trip increase_percent once. It did not, and the
-# reason is the rename: the metric this rule reads is called something
-# different from what every earlier file holds, so there was no
-# comparison to make and no violation to raise. Measured either side on
-# 2026-09-08 - points TWRK_TAG 9.2557% then 49.9880%, lines 4.8903% then
-# 39.8413%. The suppression written for it was removed the same day; see
-# the suppressions block below. DESIGN.md 7.6.3.
-#
-# There is no distinct_values rule. DESIGN.md 7.2 proposed one to catch a
-# domain violation on FEATURE_CODE, and measurement on 2026-08-14 showed
-# there is no usable rule to write yet. Lines uses 29 distinct codes
-# against a 15-value domain and points 35 against 10, but the excess is
-# only 263 and 192 features (0.18% and 0.36%), spread across codes
-# carried by a handful of records each - 'EA0610200' and 'EA6100200' are
-# single mistyped records of 'EA06100200'. That is years of accumulated
-# slips rather than an event. A rule on domain membership fails every run
-# forever; a rule on a code appearing since the last check fires on the
-# next typo, at a severity that would pause pruning and block promotion.
-# The distinct values and their per-code counts are recorded in every
-# metrics file instead, as value_counts and values_outside_domain, so the
-# baseline period can decide what a useful rule would look like.
-# The risk this leaves uncovered is in DESIGN.md 7.6.
-#
-# Only FAIL gates the nightly push in Phase 2. WARN alerts and is recorded.
+# There is no rule on the works-type field (FEATURE_CODE). Both layers
+# already hold more codes than their domain allows - a few hundred features
+# out of ~200,000, mostly old typos such as 'EA0610200' for 'EA06100200'. A
+# rule on "codes outside the domain" would fail every day, and a rule on "a
+# new code appeared" would fail on the next typo. The codes and their counts
+# are still saved in every metrics file (value_counts and
+# values_outside_domain), so a rule can be added later. Until then, a bulk
+# edit that only changes works types is not detected.
 # ---------------------------------------------------------------------------
 thresholds:
 
   lines:
-    # NOT A PLACEHOLDER since 2026-09-07. Set from measurement on both
-    # sides, which is what the detection drill existed to provide.
+    # Set from measurement on 2026-09-07.
     #
-    # Normal: 14 days of production metrics to 2026-08-31. Both layers only
-    # ever GREW - total drift +43 lines and +7 points - and the largest
-    # single-day movement in either direction was +11 features (0.008%).
+    # Normal behaviour: over 14 days of production checks to 2026-08-31, both
+    # layers only grew, and the biggest change in a single day was +11
+    # features (0.008%).
     #
-    # Abnormal: the drill deleted 3,455 points (6.40%) and the old rule said
-    # WARN, which routes to the developer alone, blocks nothing, and would
-    # have let a backup of the damaged layer become the month's archive copy.
+    # A test on a copy of the data deleted 3,455 points (6.4%). With the old
+    # setting that was only a WARN, which blocks nothing and would have let
+    # a backup of the damaged layer become the month's archive copy.
     #
-    # And the shape was wrong, not just the number. The data owner's reading,
-    # 2026-09-07: this layer never normally loses features - the only cases
-    # are a user removing erroneous records or merging lines, and that is
-    # rare. So a loss is abnormal by nature rather than past some proportion,
-    # which makes an absolute floor the real guard and the percentage a
-    # backstop for a layer that has grown a lot since this was written.
-    #
-    # 100 is about nine times the largest daily change ever observed. A rare
-    # legitimate deletion above it raises DATA_FAIL, which pauses pruning and
-    # blocks that month's promotion until somebody looks - that is what the
-    # suppressions block is for. A threshold tuned never to inconvenience a
-    # rare planned edit is one that misses the unplanned one.
+    # The data owner confirmed on 2026-09-07 that these layers rarely lose
+    # features - only when someone removes wrong records or merges lines. So
+    # any loss over 100 features, or over 1%, is treated as a DATA_FAIL. 100
+    # is about nine times the largest daily change seen. If a planned
+    # deletion is bigger than this, add a suppression (below) for it first.
     feature_count:
       decrease:
         fail_when: any
@@ -381,71 +318,44 @@ thresholds:
         absolute: 100
         severity: FAIL
       increase:
-        # WARN, deliberately. A bulk load from a geodatabase is legitimate
-        # and happens at intervals, so this reports and blocks nothing:
-        # promotion accepts WARN, pruning continues, and it reaches the
-        # developer rather than the client. Confirmed 2026-09-07.
-        fail_when: any       # PLACEHOLDER
-        percent: 25          # PLACEHOLDER
+        # WARN on purpose: loading new records in bulk is normal and happens
+        # from time to time, so this only reports. Confirmed 2026-09-07.
+        fail_when: any
+        percent: 25
         severity: WARN
     zero_features:
       severity: FAIL
     spatial_bins:
-      # min_features is the floor below which a cell is too sparse to
-      # reason about. It is mandatory, not a preference: at 50 km the
-      # lower quartile of populated cells holds 7 features and the
-      # minimum holds 1, so without a floor any legitimate deletion of
-      # a lone feature in a sparse cell raises a FAIL. Across ~300
-      # populated cells that is a daily event, and a check that cries
-      # wolf from the first week is filtered into a folder by the
-      # second. DESIGN.md 7.2.2, requirement 1.
+      # min_features: cells with fewer features than this in the earlier run
+      # are ignored. It is needed, not optional: many cells hold only a few
+      # features, and without it a normal deletion of one feature in a
+      # sparse cell would raise a FAIL almost every day.
       bin_disappeared:
-        min_features: 20     # PLACEHOLDER
+        min_features: 20
         severity: FAIL
       bin_count_change:
-        min_features: 20     # PLACEHOLDER
-        percent: 20          # PLACEHOLDER
+        min_features: 20
+        percent: 20
         severity: WARN
     extent:
-      drift_metres: 5000     # PLACEHOLDER
+      drift_metres: 5000
       severity: WARN
     total_length:
-      change_percent: 10     # PLACEHOLDER
+      change_percent: 10
       severity: WARN
     schema:
-      # Not a placeholder. Any schema change should be looked at.
-      # Covers field names and types, domain coded values, and subtypes.
+      # Any schema change should be looked at. Covers field names and
+      # types, coded-value domains, and subtypes.
       rule: exact_match
       severity: FAIL
     missing_rate:
-      increase_percent: 5    # PLACEHOLDER
+      increase_percent: 5
       severity: WARN
-    # No distinct_values rule - see the note above the thresholds block.
+    # No works-type rule - see the note above the thresholds block.
 
   points:
-    # NOT A PLACEHOLDER since 2026-09-07. Set from measurement on both
-    # sides, which is what the detection drill existed to provide.
-    #
-    # Normal: 14 days of production metrics to 2026-08-31. Both layers only
-    # ever GREW - total drift +43 lines and +7 points - and the largest
-    # single-day movement in either direction was +11 features (0.008%).
-    #
-    # Abnormal: the drill deleted 3,455 points (6.40%) and the old rule said
-    # WARN, which routes to the developer alone, blocks nothing, and would
-    # have let a backup of the damaged layer become the month's archive copy.
-    #
-    # And the shape was wrong, not just the number. The data owner's reading,
-    # 2026-09-07: this layer never normally loses features - the only cases
-    # are a user removing erroneous records or merging lines, and that is
-    # rare. So a loss is abnormal by nature rather than past some proportion,
-    # which makes an absolute floor the real guard and the percentage a
-    # backstop for a layer that has grown a lot since this was written.
-    #
-    # 100 is about nine times the largest daily change ever observed. A rare
-    # legitimate deletion above it raises DATA_FAIL, which pauses pruning and
-    # blocks that month's promotion until somebody looks - that is what the
-    # suppressions block is for. A threshold tuned never to inconvenience a
-    # rare planned edit is one that misses the unplanned one.
+    # Same as the lines layer above: feature_count.decrease was set from
+    # measurement on 2026-09-07.
     feature_count:
       decrease:
         fail_when: any
@@ -453,59 +363,55 @@ thresholds:
         absolute: 100
         severity: FAIL
       increase:
-        # WARN, deliberately. A bulk load from a geodatabase is legitimate
-        # and happens at intervals, so this reports and blocks nothing:
-        # promotion accepts WARN, pruning continues, and it reaches the
-        # developer rather than the client. Confirmed 2026-09-07.
-        fail_when: any       # PLACEHOLDER
-        percent: 25          # PLACEHOLDER
+        # WARN on purpose - see the lines layer above.
+        fail_when: any
+        percent: 25
         severity: WARN
     zero_features:
       severity: FAIL
     spatial_bins:
-      # See the note on the lines layer above - the floor is required.
+      # See the note on the lines layer above - the minimum is required.
       bin_disappeared:
-        min_features: 20     # PLACEHOLDER
+        min_features: 20
         severity: FAIL
       bin_count_change:
-        min_features: 20     # PLACEHOLDER
-        percent: 20          # PLACEHOLDER
+        min_features: 20
+        percent: 20
         severity: WARN
     extent:
-      # Weak signal on this layer until the two known outlier records
-      # (OBJECTID 150984, 150985) are corrected. See DESIGN.md section 4.
-      drift_metres: 5000     # PLACEHOLDER
+      # Not very useful on this layer while the two known records outside BC
+      # (OBJECTID 150984, 150985) are uncorrected: they set the extent.
+      drift_metres: 5000
       severity: WARN
     schema:
       rule: exact_match
       severity: FAIL
     missing_rate:
-      increase_percent: 5    # PLACEHOLDER
+      increase_percent: 5
       severity: WARN
-    # No distinct_values rule - see the note above the thresholds block.
+    # No works-type rule - see the note above the thresholds block.
 
 
-# Temporarily suppress rules for a known, approved change - a planned bulk
-# edit or schema update. Suppressions are logged, and both dates are
-# required so a suppression cannot be open-ended in either direction.
+# Temporarily switch off one rule on one layer for a known, approved change,
+# such as a planned bulk edit or schema change. Both dates are required, so a
+# suppression always ends; both dates are included. Suppressed results are
+# still listed in the run's details and logs.
+#
+# rule must be one of these names exactly (the names used in alerts):
+#   zero_features, feature_count, total_length, extent,
+#   bin_disappeared, bin_count_change, schema, missing_rate
+# Note that "spatial_bins" is NOT a rule name - use bin_disappeared or
+# bin_count_change. A misspelled rule or layer never matches anything, so the
+# alert is sent anyway.
+#
+# layer must be lines or points. Add a reason saying what the change is and
+# who approved it.
+#
+# After editing, run pytest: it checks every entry here, and fails with a
+# message if a name is wrong, a date is missing, or an entry has ended and
+# should be removed.
+#
 # Leave empty in normal operation.
-#
-# A dated missing_rate suppression was written here for the 2026-09-08
-# re-baseline and REMOVED THE SAME DAY, because the run proved it had
-# nothing to suppress. Worth recording rather than just deleting.
-#
-# The metric was renamed with the query - null_rates_percent became
-# missing_rates_percent - so check_missing_rate looked for a field that no
-# metrics file written before that day contains, found no comparison, and
-# raised nothing. The forty-point jump on points TWRK_TAG (9.26% to 49.99%,
-# measured either side) never reached a threshold at all. The rename
-# enforces the trend break by construction, where a dated window only
-# enforces it if somebody guessed the right dates.
-#
-# The cost is the same either way and is worth being plain about: on
-# 2026-09-08 the missing_rate rule did not run on either layer. A
-# suppressed rule and a rule with nothing to compare against are both a
-# rule that is not checking that day. DESIGN.md 7.6.3.
 suppressions: []
 # Example:
 #   - rule: feature_count
@@ -518,14 +424,19 @@ suppressions: []
 # ---------------------------------------------------------------------------
 # NOTIFICATIONS
 #
-# Read by jenkins/notify.py on the GIS server. Nothing here is read by the
-# GitHub Actions jobs - they only write status objects.
+# Read by jenkins/notify.py on the Jenkins server. The GitHub Actions jobs do
+# not read this section; they only write status objects.
 #
-# Recipient addresses are NOT committed. Each role below names the
-# environment variable that holds its address list (comma separated) on the
-# Jenkins host. The routing itself lives here because it is policy rather
-# than a secret, and a single ALERT_RECIPIENTS variable cannot express
-# per-outcome routing.
+# Email addresses are NOT in this file. Each role below names an environment
+# variable that holds that role's address list (comma separated). On Jenkins
+# these come from the credential store (see jenkins/Jenkinsfile):
+#
+#   data_owner    ALERT_DATA_OWNER     credential wlw-alert-data-owner
+#   shared_inbox  ALERT_SHARED_INBOX   credential wlw-alert-shared-inbox
+#   developer     ALERT_DEVELOPER      credential wlw-alert-developer
+#
+# To change who receives alerts, change those credentials in Jenkins. To
+# change which alerts a role receives, change the routing table below.
 # ---------------------------------------------------------------------------
 notifications:
 
@@ -534,98 +445,64 @@ notifications:
     shared_inbox: ALERT_SHARED_INBOX
     developer: ALERT_DEVELOPER
 
-  # The relay is reachable from the GIS server only, never from a GitHub
-  # runner. Set on the Jenkins host: SMTP_HOST, SMTP_SENDER.
+  # The mail relay (SMTP_HOST) and sender address (SMTP_SENDER) are set on
+  # Jenkins. The relay can only be reached from the Jenkins server, not from
+  # GitHub.
   #
-  # Plain SMTP on the internal network, no authentication and no TLS, which
-  # is what the existing staging script has always used. If the relay ever
-  # starts requiring credentials that is a change to make deliberately.
+  # Plain SMTP on the internal network, with no login and no TLS, the same
+  # way the existing staging script sends mail.
   smtp_port: 25
-  # An unreachable relay must fail the poll rather than hang an hourly job
-  # until the next one starts on top of it.
+  # Give up on an unreachable relay after this long, rather than hanging
+  # until the next hourly run starts.
   smtp_timeout_seconds: 30
 
-  # DESIGN.md section 8.4. An empty list means no mail is sent.
-  # Sending routine noise to the shared inbox is the fastest way to have
-  # the whole channel rule-filtered into a folder, at which point a real
-  # DATA_FAIL goes unread. That is why only DATA_FAIL reaches the client.
+  # Who receives each kind of alert. An empty list means no email.
+  #
+  # The data owner and the shared inbox always receive the same alerts, so
+  # one never knows something the other does not.
+  #
+  # Keep routine messages away from them: people quickly start ignoring an
+  # inbox that receives noise, and then a real DATA_FAIL goes unread.
   routing:
     PASS: []
     BASELINE: [developer]
-    # Changed 2026-09-07, from the developer, and it settles something that
-    # was never actually decided. WARN routed to the developer alone on the
-    # grounds that client-side noise erodes attention (DESIGN.md 8.4) - but
-    # the five WARN rules are all statements about her data: a bulk load, a
-    # map cell thinning, the extent moving, total length changing, fields
-    # going blank.
-    #
-    # And she was already receiving most of them by accident. A validity
-    # finding widens the recipients of whatever run carries it, and points
-    # carries one on every run while OBJECTIDs 150984/150985 stand
-    # uncorrected - so a WARN on points reached all three roles, and would
-    # have silently stopped doing so the day those records were fixed. The
-    # old value was not a decision, it was a side effect.
-    #
-    # The shared inbox is included because it gets everything the data owner
-    # gets. Two addresses for one audience, so that a message cannot reach
-    # her and not the team, or the reverse.
+    # WARN goes to the data owner too: every WARN rule is about her data (a
+    # bulk load, a map cell thinning out, the extent moving, total length
+    # changing, fields going blank). Decided 2026-09-07.
     WARN: [data_owner, shared_inbox, developer]
     DATA_FAIL: [data_owner, shared_inbox, developer]
     SYSTEM_FAIL: [developer]
     stale: [developer]
     prune_paused: [developer]
-    # Not a run status. The backup reports this in the details of a run whose
-    # status is PASS, and PASS routes to nobody, so without this row the
-    # alert that promotion.no_candidate_alert_days asks for reaches no one.
-    # Observed on the first production backup, 2026-08-18. DESIGN.md 8.4.
+    # Not a run status. A backup run whose status is PASS reports this in its
+    # details when nothing has been promoted to the monthly tier by
+    # promotion.no_candidate_alert_days into the month.
     no_monthly_candidate: [developer]
-    # NOT A ROW OF ITS OWN EMAIL. These are the people ADDED to the
-    # recipients of a check run's own message when that run reports a feature
-    # whose coordinates place it outside the province.
+    # The next two are NOT separate emails. They are extra recipients ADDED
+    # to a check run's own email when that run reports a validity finding:
     #
-    # The check job reports that as a finding in its details rather than as a
-    # rule violation, because a violation carries a severity and any
-    # permanently non-PASS status permanently blocks promotion to the monthly
-    # tier - the two known bad point records would trade away every monthly
-    # restore point until somebody corrected them (DESIGN.md 7.6.1). Keeping
-    # it out of the status is also what makes it invisible to the routing
-    # above, and this row is what puts it back in front of somebody.
+    # features_outside_bc: features whose coordinates are outside BC.
+    # null_geometry: features that have no shape at all.
     #
-    # Set as a data failure is, because that is what it is: the records
-    # belong to Water Authorizations and only the data owner can correct
-    # them, and the message carries the OBJECTIDs precisely so that whoever
-    # reads it can. The cost of widening this way is that while a finding is
-    # open these recipients also see BASELINE and WARN check runs, which the
-    # rows above deliberately keep off them. Status changes are rare, so that
-    # is a handful of emails rather than a stream - but if it is not wanted
-    # during the baseline period, narrow this row to [developer] and nothing
-    # else has to change. Decided 2026-08-19, DESIGN.md 7.6.1.1.
+    # These records belong to Water Authorizations and only the data owner's
+    # team can correct them, so the data owner is included. The email lists
+    # the OBJECTIDs so they can be found.
+    #
+    # Side effect: while a finding is open, these recipients also receive
+    # that check run's BASELINE or PASS email (a PASS is only emailed when
+    # something changed). To stop that, change a row to [developer]; each
+    # row can be changed on its own.
     features_outside_bc: [data_owner, shared_inbox, developer]
-    # The second finding, added 2026-09-08, and ALSO NOT A ROW OF ITS OWN
-    # EMAIL - read it the same way as the row above.
-    #
-    # Three lines features had no geometry when this was found on
-    # 2026-09-01, two of them created that week, and nothing in the check
-    # set could see them: the count moves by two, the extent and the grid
-    # are unchanged by definition because a feature with no geometry is in
-    # no envelope and no cell, and the schema is untouched. Same gap as the
-    # row above in a second place (DESIGN.md 4.2, 7.6.2).
-    #
-    # Its own row rather than sharing the one above, so that either can be
-    # narrowed to [developer] without the other. Same recipients today,
-    # because it is the same kind of thing: records that cannot be right,
-    # belonging to Water Authorizations, which only the data owner can get
-    # corrected - and the message carries the OBJECTIDs so she can.
     null_geometry: [data_owner, shared_inbox, developer]
     weekly_summary: [data_owner, shared_inbox, developer]
 
-  # A SYSTEM_FAIL lasting this long means backups are not running, which
-  # is the data owner's problem as well as ours.
+  # If a SYSTEM_FAIL lasts this many days, backups have stopped, which the
+  # data owner needs to know as well. One extra email is sent to these roles.
   system_fail_escalation_days: 3
   system_fail_escalation_adds: [data_owner, shared_inbox]
 
-  # Reassurance that the control is alive. Not a failure-detection
-  # mechanism - staleness detection does that. DESIGN.md section 8.2.
+  # A weekly email showing the system is running. It does not detect
+  # failures; the "did not run" (stale) alert does that.
   weekly_summary:
     day: monday
     hour_local: 8

@@ -1,29 +1,29 @@
-# Keep this list short. Anything added needs a reason.
+# Dependencies for the backup and check jobs. Keep this list short and add
+# nothing without a reason.
 #
-# Versions are pinned. These jobs run unattended on a schedule, and an
-# unpinned dependency means a run that worked on Friday can fail on Monday
-# for reasons unrelated to this code - which surfaces as SYSTEM_FAIL and
-# wastes an investigation. Bump deliberately, and re-run the tests.
+# Versions are pinned. These jobs run unattended, and an unpinned dependency
+# can make a run that worked on Friday fail on Monday for reasons that have
+# nothing to do with this code. That shows up as a SYSTEM_FAIL and costs an
+# investigation. Upgrade on purpose, and re-run the tests when you do.
 #
-# Only the direct dependencies are pinned, not the ~70 packages arcgis
-# pulls in transitively. Pinning those too would need a lock file, which is
-# more machinery than this project warrants.
+# Only the direct dependencies are pinned, not the ~70 packages arcgis pulls
+# in. Pinning those too would need a lock file, which this project does not
+# need.
 #
-# jenkins/notify.py deliberately uses only boto3 and the standard library,
-# because the GIS server it runs on has limited Python environments. It
-# installs from jenkins/requirements.txt, not this file, so that arcgis is
-# never installed on that server.
+# jenkins/notify.py does not use this file. It has its own, shorter
+# jenkins/requirements.txt so that arcgis is never installed on the server
+# that runs it.
 
 arcgis==2.4.3
 boto3==1.43.71
 PyYAML==6.0.3
 
-# Reads the feature count out of the exported File Geodatabase, which is how
-# backup.py proves the artifact is a faithful snapshot rather than merely an
-# intact zip (DESIGN.md 6.5 step 2). arcpy is not available on a GitHub
-# runner and nothing else in the dependency set can open an FGDB. pyogrio
-# ships GDAL wheels, so this needs no system GDAL install; only backup.py
-# imports it, and checks.py must never do so.
+# Reads the feature count inside the exported File Geodatabase, so backup.py
+# can confirm the export holds the expected number of features and is not
+# just a valid zip. arcpy is not available on a GitHub runner, and nothing
+# else here can open a File Geodatabase. pyogrio includes GDAL, so no
+# separate GDAL install is needed. Only backup.py imports it; checks.py must
+# not.
 pyogrio==0.13.0
 
 # Testing only
