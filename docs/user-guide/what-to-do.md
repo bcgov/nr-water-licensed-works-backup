@@ -53,6 +53,13 @@ wrong no matter when it was created, and it will keep appearing until it is
 corrected or removed. The message names the affected records directly, so
 whoever corrects them can find them.
 
+Each record is named by its OBJECTID in the ArcGIS Online layer, with its
+works ID (`TWRK_TAG`, the file number) where it has one. Search for the
+OBJECTID in ArcGIS Online, for example with Select By Attributes in ArcGIS
+Pro. The BCGW copy numbers its records differently, including
+`WATER_LICENCED_WORK_LINE_ID` and `_LOC_ID`, and renumbers them every time
+the data is copied, so those numbers won't match.
+
 The number and identity of these records will change over time as they get
 corrected — this guide won't try to keep a running count, since each
 message carries the current one.

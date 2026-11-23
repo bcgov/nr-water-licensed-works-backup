@@ -1254,10 +1254,15 @@ class StandInLayer:
     url = "https://example.invalid/FeatureServer/0"
 
     def __init__(self, feature_count=100, dropped_fields=(), missing_count=0,
-                 null_geometry_objectids=()):
+                 null_geometry_objectids=(), works_ids=None, works_id_error=False):
         self.feature_count = feature_count
         self.dropped_fields = set(dropped_fields)
         self.missing_count = missing_count
+        # TWRK_TAG by OBJECTID, for the works ID lookup. An OBJECTID not in
+        # here is not returned, as if deleted between queries.
+        self.works_ids = dict(works_ids or {})
+        self.works_id_error = works_id_error
+        self.works_id_queries = []
         # Features counted by the layer and matched by neither spatial
         # predicate, so the partition below has to account for them.
         self.null_geometry_objectids = list(null_geometry_objectids)
@@ -1292,7 +1297,17 @@ class StandInLayer:
                 )
 
     def post(self, url, params):
-        """The two raw REST calls: grouped value counts, and ids outside."""
+        """The raw REST calls: grouped value counts, ids, and works ids."""
+        if "objectIds" in params:
+            self.works_id_queries.append(params)
+            self.reject_dropped(params.get("outFields", ""))
+            if self.works_id_error:
+                raise ValueError("{'error': {'code': 400, 'message': 'Unable to perform query'}}")
+            asked = [int(part) for part in params["objectIds"].split(",")]
+            return {"features": [
+                {"attributes": {"OBJECTID": object_id, "TWRK_TAG": self.works_ids[object_id]}}
+                for object_id in asked if object_id in self.works_ids
+            ]}
         if params.get("returnIdsOnly") == "true":
             if params.get("where") == checks.NULL_GEOMETRY_WHERE:
                 return {"objectIds": list(self.null_geometry_objectids)}
@@ -1355,7 +1370,8 @@ def test_collect_layer_metrics_collects_all_of_it(monkeypatch):
         "missing_counts", "missing_rates_percent", "distinct_value_field",
         "value_counts", "domain_coded_values", "values_outside_domain",
         "spatial_bins", "spatial_bins_populated", "features_inside_grid",
-        "features_outside_grid", "objectids_outside_grid", "query_retries",
+        "features_outside_grid", "objectids_outside_grid", "works_ids",
+        "query_retries",
     }
     assert metrics["feature_count"] == 100
     assert metrics["spatial_bins_populated"] == 1
@@ -1684,6 +1700,129 @@ def test_no_null_geometry_produces_no_finding():
     assert checks.null_geometry_finding("points", {
         "features_with_null_geometry": 0, "objectids_with_null_geometry": [],
     }) is None
+
+
+# ---------------------------------------------------------------------------
+# Works IDs beside the OBJECTIDs
+#
+# Requested by the data owner (2026-11). The works ID (TWRK_TAG) is a second
+# way to recognise a record, not a replacement for the OBJECTID: it is often
+# blank and works on the same file share it.
+# ---------------------------------------------------------------------------
+
+
+def test_a_finding_shows_the_works_id_beside_each_objectid():
+    """The real records at the time this was written. A blank works ID is
+    said to be blank, rather than left out, so the reader is not left
+    wondering whether it was looked up."""
+    finding = checks.outside_bc_finding("points", metrics(
+        **OUTLIERS, works_ids={"150984": "20017474", "150985": None}))
+
+    assert finding == (
+        "points: 2 features are outside British Columbia "
+        "(OBJECTID 150984, works ID 20017474; OBJECTID 150985, no works ID)."
+    )
+
+
+def test_the_null_geometry_finding_shows_the_works_id_too():
+    finding = checks.null_geometry_finding("lines", {
+        "features_with_null_geometry": 1,
+        "objectids_with_null_geometry": [420170],
+        "works_ids": {"420170": None},
+    })
+
+    assert finding == "lines: 1 feature has no geometry (OBJECTID 420170, no works ID)."
+
+
+def test_a_finding_without_works_ids_reads_as_it_did_before():
+    """Older metrics files have no works_ids, and a failed lookup leaves it
+    empty. Either way the records are still named by OBJECTID."""
+    for works_ids in (None, {}):
+        finding = checks.outside_bc_finding(
+            "points", metrics(**OUTLIERS, works_ids=works_ids))
+        assert finding == (
+            "points: 2 features are outside British Columbia (OBJECTID 150984, 150985)."
+        )
+
+
+def test_a_record_missing_from_the_lookup_is_still_named():
+    """Deleted between the two queries: named by OBJECTID alone, not dropped
+    and not wrongly called blank."""
+    finding = checks.outside_bc_finding("points", metrics(
+        **OUTLIERS, works_ids={"150984": "20017474"}))
+
+    assert "(OBJECTID 150984, works ID 20017474; OBJECTID 150985)." in finding
+
+
+def test_works_ids_keep_the_first_n_of_count_wording():
+    named = list(range(150900, 150900 + checks.MAX_OBJECTIDS_NAMED))
+    finding = checks.outside_bc_finding("points", metrics(
+        features_outside_grid=47, objectids_outside_grid=named,
+        works_ids={str(object_id): "2000" for object_id in named}))
+
+    assert finding.startswith("points: 47 features are")
+    assert finding.endswith(f"works ID 2000 - the first {checks.MAX_OBJECTIDS_NAMED} of 47).")
+
+
+def test_collection_looks_up_the_works_ids_of_the_named_records(monkeypatch):
+    """Blank and whitespace-only tags are both recorded as None, so the
+    finding says 'no works ID' for either."""
+    layer = StandInLayer(100, null_geometry_objectids=[7, 8, 9],
+                         works_ids={7: "20017474", 8: "", 9: "   "})
+    monkeypatch.setattr(checks, "open_layer", lambda gis, cfg: layer)
+
+    measured = checks.collect_layer_metrics(
+        None, "lines", stand_in_layer_config(), stand_in_config())
+
+    assert measured["works_ids"] == {"7": "20017474", "8": None, "9": None}
+    # One query for all of them, asking only for the two fields needed.
+    assert len(layer.works_id_queries) == 1
+    assert layer.works_id_queries[0]["outFields"] == "OBJECTID,TWRK_TAG"
+    assert checks.null_geometry_finding("lines", measured) == (
+        "lines: 3 features have no geometry (OBJECTID 7, works ID 20017474; "
+        "OBJECTID 8, no works ID; OBJECTID 9, no works ID)."
+    )
+
+
+def test_no_lookup_is_made_when_nothing_is_named(monkeypatch):
+    """The normal day on lines: nothing to name, so no extra query."""
+    layer = StandInLayer(100)
+    monkeypatch.setattr(checks, "open_layer", lambda gis, cfg: layer)
+
+    measured = checks.collect_layer_metrics(
+        None, "lines", stand_in_layer_config(), stand_in_config())
+
+    assert measured["works_ids"] == {}
+    assert layer.works_id_queries == []
+
+
+def test_a_failed_works_id_lookup_does_not_stop_the_run(monkeypatch):
+    """The works ID is a hint for the reader. Failing the whole run over it
+    would trade a complete metrics file for a nicer sentence."""
+    layer = StandInLayer(100, null_geometry_objectids=[7], works_id_error=True)
+    monkeypatch.setattr(checks, "open_layer", lambda gis, cfg: layer)
+
+    measured = checks.collect_layer_metrics(
+        None, "lines", stand_in_layer_config(), stand_in_config())
+
+    assert measured["works_ids"] == {}
+    assert checks.null_geometry_finding("lines", measured) == (
+        "lines: 1 feature has no geometry (OBJECTID 7)."
+    )
+
+
+def test_a_deleted_works_id_field_is_not_queried(monkeypatch):
+    """Same reasoning as the other per-field queries: asking for a deleted
+    field would make the service reject the query. The stand-in raises if
+    TWRK_TAG is asked for after it is dropped."""
+    layer = StandInLayer(100, ["TWRK_TAG"], null_geometry_objectids=[7])
+    monkeypatch.setattr(checks, "open_layer", lambda gis, cfg: layer)
+
+    measured = checks.collect_layer_metrics(
+        None, "lines", stand_in_layer_config(), stand_in_config())
+
+    assert layer.works_id_queries == []
+    assert measured["works_ids"] == {}
 
 
 def test_the_null_geometry_finding_is_not_a_rule_and_does_not_block_promotion(monkeypatch):

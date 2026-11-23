@@ -26,6 +26,7 @@ compared against.
 | `value_counts`, `values_outside_domain` | Every works-type code in use with its count, and which codes aren't in the domain. |
 | `absent_fields` | Fields named in `config.yml` that the layer no longer has. |
 | `features_with_null_geometry`, `objectids_with_null_geometry` | Count and OBJECTIDs of features with no shape. |
+| `works_ids` | The `TWRK_TAG` of each OBJECTID named above, keyed by OBJECTID as text; `null` where blank. Shown beside the OBJECTID in the finding. Empty when nothing is named or the lookup failed. Missing from files before 2026-11-23. |
 | `query_retries` | How many queries had to be retried. A rising number is an early sign the service is becoming unreliable. |
 
 Metrics files from before 2026-09-08 use `null_counts` and

@@ -1573,6 +1573,26 @@ def test_the_bootstrap_fetches_exactly_what_the_workflow_publishes():
     is the part that can go wrong: the publisher's local path is the
     bootstrap's destination, and its published name is the bootstrap's key.
     """
+def test_adding_works_ids_does_not_resend_an_unchanged_finding():
+    """The day works IDs were added, the same two records were reported in
+    longer wording. The dedup value is the layer, count and kind only, so the
+    data owner gets no repeat email for records she has already been told
+    about. Checked for both kinds of finding."""
+    outside = {"features_outside_grid": 2, "objectids_outside_grid": [150984, 150985]}
+    null = {"features_with_null_geometry": 1, "objectids_with_null_geometry": [420170]}
+    works_ids = {"150984": "20017474", "150985": None, "420170": None}
+
+    before = [checks.outside_bc_finding("points", outside),
+              checks.null_geometry_finding("lines", null)]
+    after = [checks.outside_bc_finding("points", {**outside, "works_ids": works_ids}),
+             checks.null_geometry_finding("lines", {**null, "works_ids": works_ids})]
+
+    assert before != after
+    assert "works ID 20017474" in after[0]
+    assert notify.findings_signature(before) == notify.findings_signature(after)
+    assert [notify.finding_tag(line) for line in after] == ["outside_bc", "null_geometry"]
+
+
     import publish_notify_code
 
     assert bootstrap_wanted() == {

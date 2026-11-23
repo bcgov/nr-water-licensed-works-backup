@@ -87,6 +87,12 @@ MAX_CELLS_NAMED = 5
 # correcting the records works from, so a few more are listed than cells.
 MAX_OBJECTIDS_NAMED = 10
 
+# The works ID (the water file number) shown next to each OBJECTID a finding
+# names. Requested by the data owner as a second way to recognise a record.
+# Not an identifier: about half of points and 40% of lines leave it blank,
+# and works on the same file share it. The BCGW copy calls it WORKS_ID.
+WORKS_ID_FIELD = "TWRK_TAG"
+
 # How a null value is shown in the value counts. str(None) would give "None",
 # which could be confused with a real code spelled "None".
 NULL_VALUE_LABEL = "(null)"
@@ -432,6 +438,37 @@ def query_objectids_outside_envelope(layer, bounds, wkid, retries=None):
     return sorted(int(object_id) for object_id in response["objectIds"] or [])
 
 
+def query_works_ids(layer, object_ids, retries=None):
+    """The works ID of each named feature, keyed by OBJECTID as a string.
+
+    A blank works ID is recorded as None, so the finding can say the record
+    has none. An OBJECTID the service does not return (deleted since it was
+    named) is left out, and the finding shows it without a works ID.
+
+    Keys are strings because the metrics file is JSON. At most
+    2 x MAX_OBJECTIDS_NAMED IDs are asked for, well under maxRecordCount.
+    """
+    id_field = layer.properties["objectIdField"]
+    response = attempt_query("works ids of named features", lambda: layer._con.post(
+        f"{layer.url}/query",
+        {
+            "f": "json",
+            "objectIds": ",".join(str(object_id) for object_id in object_ids),
+            "outFields": f"{id_field},{WORKS_ID_FIELD}",
+            "returnGeometry": "false",
+        },
+    ), retries)
+    if "features" not in response:
+        raise RuntimeError(f"The works ID query on {layer.url} returned no features field.")
+    works_ids = {}
+    for feature in response["features"]:
+        attributes = feature["attributes"]
+        value = attributes.get(WORKS_ID_FIELD)
+        value = str(value).strip() if value is not None else ""
+        works_ids[str(int(attributes[id_field]))] = value or None
+    return works_ids
+
+
 def grid_cells(grid):
     """The fixed grid, as a list of (cell_id, bounds) pairs.
 
@@ -753,6 +790,23 @@ def collect_layer_metrics(gis, layer_key, layer_config, config):
             "OBJECTID %s", layer_key, f"{outside:,}",
             ", ".join(str(object_id) for object_id in metrics["objectids_outside_grid"]),
         )
+
+    # The works ID of each feature named above, shown beside its OBJECTID in
+    # the finding. Only a hint for the reader, so it never stops the run: if
+    # the field is gone or the query fails twice, the finding names the
+    # records by OBJECTID alone, as it did before this was added.
+    metrics["works_ids"] = {}
+    named = sorted(set(metrics["objectids_with_null_geometry"])
+                   | set(metrics["objectids_outside_grid"]))
+    if named and WORKS_ID_FIELD in layer_fields:
+        try:
+            metrics["works_ids"] = query_works_ids(layer, named, retries)
+        except Exception as exc:
+            logger.warning(
+                "%s: could not look up the works IDs of the named features "
+                "(%s), so the finding names them by OBJECTID only",
+                layer_key, safe_reason(exc),
+            )
 
     metrics["query_retries"] = len(retries)
     if retries:
@@ -1282,14 +1336,9 @@ def outside_bc_finding(layer_key, current):
     if not outside:
         return None
 
-    object_ids = current.get("objectids_outside_grid") or []
-    named = ", ".join(str(object_id) for object_id in object_ids)
-    if not named:
-        which = "this run could not name them"
-    elif outside > len(object_ids):
-        which = f"OBJECTID {named} - the first {len(object_ids)} of {outside:,}"
-    else:
-        which = f"OBJECTID {named}"
+    which = which_records(
+        current.get("objectids_outside_grid") or [], outside, current.get("works_ids")
+    )
 
     # Plain wording, because the data owner reads this line in an email.
     subject = "feature is" if outside == 1 else "features are"
@@ -1310,24 +1359,57 @@ def null_geometry_finding(layer_key, current):
     rectangle, and a few of them barely move the feature count. So it is
     reported as a validity finding (see the section comment above).
 
-    Same format as outside_bc_finding - layer and count first, OBJECTIDs in
+    Same format as outside_bc_finding - layer and count first, the records in
     brackets - because jenkins/notify.py reads both the same way.
     """
     count = current.get("features_with_null_geometry")
     if not count:
         return None
 
-    object_ids = current.get("objectids_with_null_geometry") or []
-    named = ", ".join(str(object_id) for object_id in object_ids)
-    if not named:
-        which = "this run could not name them"
-    elif count > len(object_ids):
-        which = f"OBJECTID {named} - the first {len(object_ids)} of {count:,}"
-    else:
-        which = f"OBJECTID {named}"
+    which = which_records(
+        current.get("objectids_with_null_geometry") or [], count, current.get("works_ids")
+    )
 
     subject = "feature has" if count == 1 else "features have"
     return f"{layer_key}: {count:,} {subject} no geometry ({which})."
+
+
+def which_records(object_ids, count, works_ids):
+    """The text in brackets at the end of a finding: which records it means.
+
+    Each record is named by its ArcGIS Online OBJECTID, which stays the same
+    for as long as the feature exists. The works ID is added after it when
+    the run looked them up, for example
+    "OBJECTID 150984, works ID 20017474; OBJECTID 150985, no works ID".
+
+    works_ids is None or empty in a metrics file written before works IDs
+    were collected, or when the lookup failed; the records are then named by
+    OBJECTID alone, as "OBJECTID 150984, 150985". An OBJECTID missing from
+    works_ids is shown without a works ID.
+
+    The BCGW copy's own IDs (OBJECTID, WATER_LICENCED_WORK_LOC_ID / _LINE_ID)
+    are not used: they are renumbered every time the data is copied to BCGW.
+    """
+    if not object_ids:
+        return "this run could not name them"
+
+    if works_ids:
+        parts = []
+        for object_id in object_ids:
+            key = str(object_id)
+            if key not in works_ids:
+                parts.append(f"OBJECTID {object_id}")
+            elif works_ids[key]:
+                parts.append(f"OBJECTID {object_id}, works ID {works_ids[key]}")
+            else:
+                parts.append(f"OBJECTID {object_id}, no works ID")
+        named = "; ".join(parts)
+    else:
+        named = "OBJECTID " + ", ".join(str(object_id) for object_id in object_ids)
+
+    if count > len(object_ids):
+        return f"{named} - the first {len(object_ids)} of {count:,}"
+    return named
 
 
 # ---------------------------------------------------------------------------
