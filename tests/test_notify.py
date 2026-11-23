@@ -911,6 +911,100 @@ def test_the_summary_reports_what_ran_and_what_is_overdue(sent):
     assert "Nothing is overdue" not in summary["body"]
 
 
+# Open findings in the weekly summary. A finding is emailed when it appears
+# or changes, and the dedup keeps it from repeating daily. Without the weekly
+# listing, a record nobody corrected was never mentioned again.
+
+NULL_LINE = "lines: 1 feature has no geometry (OBJECTID 420170, no works ID)."
+OUTSIDE_WITH_WORKS_IDS = (
+    "points: 2 features are outside British Columbia "
+    "(OBJECTID 150984, works ID 20017474; OBJECTID 150985, no works ID)."
+)
+LAST_SENT_SUMMARY = {
+    "weekly_summary": {"value": "2026-08-17", "roles": [], "sent_utc": stamp(at(17, 15))}
+}
+
+
+def week_with_findings(details, last_check_status="PASS"):
+    """A week of check and backup runs, every check reporting `details`.
+    The last check run before the Monday summary can be given another
+    status."""
+    entries = [run("checks", at(day, 2, 6), "PASS", details=details) for day in range(18, 24)]
+    entries.append(run("checks", at(24, 2, 6), last_check_status,
+                       details=[] if last_check_status == "SYSTEM_FAIL" else details))
+    entries += [run("backup", at(day, 4, 40), "PASS") for day in (18, 20, 22)]
+    return entries
+
+
+def test_the_weekly_summary_lists_records_still_needing_correction(sent):
+    entries = week_with_findings([OUTSIDE_WITH_WORKS_IDS, NULL_LINE])
+
+    poll_hourly(entries, at(24, 14), at(24, 16), state=dict(LAST_SENT_SUMMARY))
+
+    summary = only(sent, "Weekly summary")
+    assert summary["subject"].endswith(
+        "Weekly summary, 2026-08-24: 3 records still need correcting")
+    assert "Still needs correcting" in flat(summary["body"])
+    assert "OBJECTID 150984, works ID 20017474" in flat(summary["body"])
+    assert "OBJECTID 420170" in flat(summary["body"])
+    # Same recipients as any weekly summary: the data owner is one of them.
+    assert sorted(summary["to"]) == sorted(ADDRESSES.values())
+
+
+def test_one_open_record_reads_as_a_sentence_in_the_subject(sent):
+    entries = week_with_findings([NULL_LINE])
+
+    poll_hourly(entries, at(24, 14), at(24, 16), state=dict(LAST_SENT_SUMMARY))
+
+    assert only(sent, "Weekly summary")["subject"].endswith(
+        ": 1 record still needs correcting")
+
+
+def test_a_clean_week_has_no_correction_section(sent):
+    poll_hourly(passing_week(), at(24, 14), at(24, 16), state=dict(LAST_SENT_SUMMARY))
+
+    summary = only(sent, "Weekly summary")
+    assert summary["subject"].endswith("Weekly summary, 2026-08-24")
+    assert "Still needs correcting" not in flat(summary["body"])
+
+
+def test_corrected_records_drop_out_of_the_summary(sent):
+    """Earlier runs reported them, the latest does not: they were fixed."""
+    entries = week_with_findings([NULL_LINE])
+    entries[-4] = run("checks", at(24, 2, 6), "PASS")
+
+    poll_hourly(entries, at(24, 14), at(24, 16), state=dict(LAST_SENT_SUMMARY))
+
+    assert "Still needs correcting" not in flat(only(sent, "Weekly summary")["body"])
+
+
+def test_a_failed_check_run_does_not_hide_open_records(sent):
+    """A SYSTEM_FAIL measures nothing, so it reports no findings. One failed
+    night before the Monday must not make the records look corrected."""
+    entries = week_with_findings([NULL_LINE], last_check_status="SYSTEM_FAIL")
+
+    poll_hourly(entries, at(24, 14), at(24, 16), state=dict(LAST_SENT_SUMMARY))
+
+    summary = only(sent, "Weekly summary")
+    assert "Still needs correcting" in flat(summary["body"])
+    assert "OBJECTID 420170" in flat(summary["body"])
+
+
+def test_open_records_are_listed_every_week_not_once(sent):
+    """The point of the change: an unchanged finding comes back each Monday,
+    while the daily dedup still sends no repeat in between."""
+    entries = [run("checks", at(day, 2, 6), "PASS", details=[NULL_LINE])
+               for day in range(18, 32)]
+
+    poll_hourly(entries, at(24, 14), at(31, 16), state=dict(LAST_SENT_SUMMARY))
+
+    summaries = [message for message in sent if "Weekly summary" in message["subject"]]
+    assert len(summaries) == 2
+    assert all(message["subject"].endswith(": 1 record still needs correcting")
+               for message in summaries)
+    assert all("OBJECTID 420170" in flat(message["body"]) for message in summaries)
+
+
 # ---------------------------------------------------------------------------
 # The routing table drives every recipient
 # ---------------------------------------------------------------------------
@@ -1477,6 +1571,26 @@ def test_the_signature_reads_a_count_written_with_thousands_separators():
         "points", {"features_outside_grid": 53987, "objectids_outside_grid": [1, 2]},
     )
     assert notify.findings_signature([finding]) == "points 53987 outside_bc"
+
+
+def test_adding_works_ids_does_not_resend_an_unchanged_finding():
+    """The day works IDs were added, the same two records were reported in
+    longer wording. The dedup value is the layer, count and kind only, so the
+    data owner gets no repeat email for records she has already been told
+    about. Checked for both kinds of finding."""
+    outside = {"features_outside_grid": 2, "objectids_outside_grid": [150984, 150985]}
+    null = {"features_with_null_geometry": 1, "objectids_with_null_geometry": [420170]}
+    works_ids = {"150984": "20017474", "150985": None, "420170": None}
+
+    before = [checks.outside_bc_finding("points", outside),
+              checks.null_geometry_finding("lines", null)]
+    after = [checks.outside_bc_finding("points", {**outside, "works_ids": works_ids}),
+             checks.null_geometry_finding("lines", {**null, "works_ids": works_ids})]
+
+    assert before != after
+    assert "works ID 20017474" in after[0]
+    assert notify.findings_signature(before) == notify.findings_signature(after)
+    assert [notify.finding_tag(line) for line in after] == ["outside_bc", "null_geometry"]
 
 
 def test_a_line_the_signature_cannot_parse_still_produces_one_email():

@@ -16,9 +16,9 @@ further down.
 |---|---|
 | **A data problem** | A check found something that needs a person: a drop in feature count, a populated map area emptying, the field structure changing. The message says which check and by how much. |
 | **A warning** | Something moved more than expected, but below the level that needs action — a bulk load, an area thinning out, fields going blank. |
-| **A record that cannot be right** | A feature whose coordinates place it outside British Columbia, or one with no shape at all. It names the affected records, and it appears on every message until they are corrected. |
-| **A weekly summary, Monday morning** | Confirmation the whole system is running, with the week's results. |
-| **"Resolved"** | A problem you were told about has cleared. |
+| **A record that cannot be right** | A feature whose coordinates place it outside British Columbia, or one with no shape at all. It names the affected records. They are emailed when first found, and listed again in every weekly summary until they are corrected. |
+| **A weekly summary, Monday morning** | Confirmation the whole system is running, with the week's results, and any records that still need correcting. |
+| **"Resolved"** | A problem already reported has cleared. |
 
 ## What stays with the maintainer
 
@@ -44,7 +44,9 @@ system is alive.
 **A problem lasting a week is one email, not seven.** The data owner is
 told when a situation starts and when it ends. It repeats only if the
 situation genuinely changes — a second bad record, or a different check
-failing.
+failing. Records that still need correcting are the exception: the weekly
+summary lists them every Monday, and its subject line says how many there
+are, so they are not forgotten.
 
 **An alert that says a job did not run is about the pipeline, not about
 the data.** Those go to the maintainer only.

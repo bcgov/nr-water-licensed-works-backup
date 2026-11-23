@@ -68,16 +68,20 @@ message carries the current one.
 typically long-standing data issues rather than something that just broke.
 Correcting them removes them from every future message.
 
-**Who else knows.** The Water Business shared inbox and the maintainer, on
-whichever message happens to carry the finding.
+**Who else knows.** The Water Business shared inbox and the maintainer. The
+records are emailed when first found, then listed in every weekly summary
+until they are corrected.
 
 ## A weekly summary
 
 **What it means.** Sent every Monday morning, whatever happened that week.
 It exists so that silence isn't the only sign the system is working.
 
-**Does this need action?** No. It's confirmation, not a call to action.
-If it ever lists a job as **overdue**, the maintainer has already been told.
+**Does this need action?** Usually not. If it ever lists a job as
+**overdue**, the maintainer has already been told. If it has a **Still needs
+correcting** section, those are the records described above under "A record
+that cannot be right", still waiting to be corrected; the subject line says
+how many.
 
 ## "Resolved"
 
@@ -93,10 +97,11 @@ original alert, so nobody is left thinking the problem is still open.
 for a few days because of a technical problem (for example a sign-in or
 storage problem), not a problem with the data. While it lasts, no new
 backups are being taken. The maintainer has been alerted since the first
-day; this message goes to you as well because it has lasted this long.
+day; this message goes to the data owner and the shared inbox as well
+because it has lasted this long.
 
-**Does this need action?** Not from you, unless you have not heard from the
-maintainer. You will receive a "Resolved" message when it is fixed.
+**Does this need action?** No, unless the maintainer has gone quiet. A
+"Resolved" message follows when it is fixed.
 
 ## If something is unclear
 

@@ -502,7 +502,9 @@ notifications:
   system_fail_escalation_adds: [data_owner, shared_inbox]
 
   # A weekly email showing the system is running. It does not detect
-  # failures; the "did not run" (stale) alert does that.
+  # failures; the "did not run" (stale) alert does that. It also lists the
+  # records that still need correcting (the validity findings above), so a
+  # finding nobody has fixed comes back every week rather than once.
   weekly_summary:
     day: monday
     hour_local: 8

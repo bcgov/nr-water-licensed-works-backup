@@ -434,15 +434,40 @@ def findings_signature(lines):
     """
     found = []
     for line in lines:
-        layer, separator, rest = line.partition(":")
-        # The count may have thousands separators (1,234).
-        count = rest.strip().split(" ", 1)[0].replace(",", "")
+        layer = line.partition(":")[0]
+        count = finding_count(line)
         tag = finding_tag(line)
-        if separator and layer and count.isdigit() and tag:
-            found.append(f"{layer} {int(count)} {tag}")
+        if count is not None and tag:
+            found.append(f"{layer} {count} {tag}")
         else:
             found.append(line)
     return ", ".join(sorted(found))
+
+
+def finding_count(line):
+    """How many records one finding line is about, or None if the line is
+    not in the '<layer>: <count> ...' format checks.py writes."""
+    layer, separator, rest = line.partition(":")
+    # The count may have thousands separators (1,234).
+    count = rest.strip().split(" ", 1)[0].replace(",", "")
+    if separator and layer and count.isdigit():
+        return int(count)
+    return None
+
+
+def open_findings(history):
+    """The findings still open, and the check run that reported them.
+
+    Taken from the most recent check run that reached a verdict. A
+    SYSTEM_FAIL stops before measuring anything, so it reports no findings;
+    using it would make open records vanish from the weekly summary for a
+    week because of one failed night. Returns (None, []) if no check run in
+    the history reached a verdict.
+    """
+    for record in reversed(records_for(history, CHECKS_JOB)):
+        if status_of(record) not in (None, "SYSTEM_FAIL"):
+            return record, finding_lines(record)
+    return None, []
 
 
 def system_fail_episode(history, job):
@@ -1439,6 +1464,12 @@ def weekly_summary_notification(config, records, history, now, summary_day):
     It reports the week; it does not detect failures (stale_notification
     does that). It is sent once because its dedup value is that Monday's
     date, which every poll that day works out the same.
+
+    It also lists the records that still need correcting (the validity
+    findings of the latest check run), and counts them in the subject. A
+    finding is emailed when it first appears or changes, and the dedup keeps
+    it from repeating daily, so without this a record nobody corrected went
+    unmentioned for weeks. Here it comes back every Monday until it is fixed.
     """
     since = now - datetime.timedelta(days=SUMMARY_DAYS)
     rows = []
@@ -1484,11 +1515,33 @@ def weekly_summary_notification(config, records, history, now, summary_day):
             paragraph("**Nothing is overdue.** Every expected run has reported.")
         )
 
+    subject = f"{SUBJECT_PREFIX} Weekly summary, {summary_day}"
+    reported_by, findings = open_findings(history)
+    if findings:
+        blocks.extend([
+            heading("Still needs correcting"),
+            bullets(finding_bullet(line) for line in findings),
+            paragraph(
+                f"Reported by the integrity check on "
+                f"{local_text(config, reported_by.moment)}. These records are "
+                f"listed every week until they are corrected in ArcGIS Online."
+            ),
+        ])
+        counts = [finding_count(line) for line in findings]
+        if None in counts:
+            subject += ": records still need correcting"
+        else:
+            total = sum(counts)
+            subject += (
+                f": {total:,} record{'' if total == 1 else 's'} still "
+                f"need{'s' if total == 1 else ''} correcting"
+            )
+
     return notification(
         key="weekly_summary",
         value=summary_day,
         roles=routing_for(config, "weekly_summary"),
-        subject=f"{SUBJECT_PREFIX} Weekly summary, {summary_day}",
+        subject=subject,
         blocks=blocks,
     )
 
