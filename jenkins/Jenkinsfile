@@ -34,7 +34,7 @@ pipeline {
     // Agents get replaced, so nothing the job needs between runs may be kept
     // on an agent's disk. That is why its record of what it has sent is kept
     // in object storage.
-    agent { label 'Muncher' }
+    agent { label 'muncher' }
 
     options {
         // Keep the last 50 builds (a little over two days of hourly runs).
