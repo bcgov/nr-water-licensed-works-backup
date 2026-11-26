@@ -1356,10 +1356,9 @@ def test_one_unreachable_recipient_does_not_stop_the_other_alert(monkeypatch):
 #
 # The only thing this job writes. It lives in the bucket under notify/ rather
 # than on the Jenkins host, because the Jenkins instance is a shared service
-# this project does not administer and the job is not pinned to one agent - a
-# state file on the agent that ran last hour is invisible to the one that runs
-# next, and the symptom of that is the hourly flood the design exists to
-# prevent.
+# this project does not administer and its agents get replaced - a state file
+# on one agent is invisible to the next one, and the symptom of that is alerts
+# already sent going out again.
 # ---------------------------------------------------------------------------
 
 
@@ -1415,8 +1414,8 @@ def test_the_state_round_trips():
 
 def test_the_state_survives_the_job_moving_between_agents(sent):
     """The reason it is in the bucket at all. Two consecutive polls that share
-    nothing but the bucket must still deduplicate - which is what a Jenkins job
-    free to run on more than one agent actually does."""
+    nothing but the bucket must still deduplicate - which is what happens when
+    the Jenkins job moves to another agent."""
     entries = [run("checks", at(19, 2, 6), "DATA_FAIL", "Points feature count fell 14%.")]
     written = {}
 

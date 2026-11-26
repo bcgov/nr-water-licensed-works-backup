@@ -25,16 +25,16 @@
 // then paste it into Jenkins.
 
 pipeline {
-    // The job runs on algorab or schedar, where most other jobs on this
-    // Jenkins run. These are agent names. If a name matches no agent, Jenkins
-    // does not report an error: the build just waits in the queue forever,
-    // and neither the timeout below nor the failure email ever triggers. If
-    // this job goes quiet after this line is changed, check the build queue.
+    // The job runs on the Muncher agent. Labels are case-sensitive. If a
+    // label matches no agent, Jenkins does not report an error: the build
+    // just waits in the queue forever, and neither the timeout below nor the
+    // failure email ever triggers. If this job goes quiet after this line is
+    // changed, check the build queue.
     //
-    // The job can run on a different agent each hour, so nothing it needs
-    // between runs may be kept on an agent's disk. That is why its record of
-    // what it has sent is kept in object storage.
-    agent { label 'algorab || schedar' }
+    // Agents get replaced, so nothing the job needs between runs may be kept
+    // on an agent's disk. That is why its record of what it has sent is kept
+    // in object storage.
+    agent { label 'Muncher' }
 
     options {
         // Keep the last 50 builds (a little over two days of hourly runs).
@@ -86,13 +86,12 @@ pipeline {
         // from; compare it with the latest commit on main now and then.
         //
         // 'git': checks the repository out on the agent, so the code is always
-        // current. It needs git installed on the agent (algorab has none) and
-        // the no_proxy parameter below. Only worth making the default if git
-        // is installed on both agents.
+        // current. It needs git installed on the agent, and the no_proxy
+        // parameter below. Check that both work before making it the default.
         choice(
             name: 'CODE_SOURCE',
             choices: ['object_storage', 'git'],
-            description: 'Where to get notify.py and config.yml. git needs git installed on the agent, and algorab has none.'
+            description: 'Where to get notify.py and config.yml. git needs git installed on the agent.'
         )
 
         // Only used when CODE_SOURCE is 'git'. Jenkins gives every agent a
@@ -286,7 +285,7 @@ if __name__ == "__main__":
                 // CODE_SOURCE set to object_storage. Common errors:
                 //
                 //   Cannot run program "git.exe" ... cannot find the file
-                //       git is not installed on this agent (true of algorab).
+                //       git is not installed on this agent.
                 //
                 //   "Failed to connect to forwardproxy.nrs.bcgov port 23128"
                 //       no_proxy is not reaching git. Check it is still a

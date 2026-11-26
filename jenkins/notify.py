@@ -1653,10 +1653,10 @@ def unpromoted_month(config, record, now):
 # The only thing this job writes: notify/state.json in the bucket, next to
 # status/ and metrics/ and never inside a backup folder.
 #
-# It is in the bucket rather than on the Jenkins machine because the job can
-# run on a different Jenkins agent each hour. A file on one agent's disk
-# would not be seen by the next agent, and the result would be an email every
-# hour.
+# It is in the bucket rather than on the Jenkins machine so that it does not
+# depend on which agent the job runs on. A file on one agent's disk would be
+# lost when the job moves to another, for example when a server is replaced,
+# and alerts already sent would be sent again.
 #
 # save_state takes no key argument and always writes to state_key(), and
 # tests/test_notify.py checks that this file writes nowhere else and has no
