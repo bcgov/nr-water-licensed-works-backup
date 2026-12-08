@@ -90,6 +90,11 @@ data.*
   **Backup** or **Checks** workflow, and click **Run workflow**. This is the
   safest way to re-run after a `SYSTEM_FAIL` has been fixed, because it
   uses the same secrets and environment as the scheduled run.
+- **Switching a workflow back on** — `gh workflow list --all` shows each
+  workflow's state, and `disabled_inactivity` means GitHub switched it off
+  (see [How it runs]({{ site.baseurl }}{% link developer-guide/how-it-runs.md %})).
+  `gh workflow enable checks.yml` (or `backup.yml`) switches it back on, as
+  does **Enable workflow** on the workflow's page under **Actions**.
 - **`run_checks.py --config path/to/config.yml`** and
   **`run_backup.py --config ...`** — run a job from your own machine,
   optionally against a different configuration (for example test copies of

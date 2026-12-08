@@ -43,7 +43,8 @@ on:
   workflow_dispatch:
 
 # Read access to the repository only. The job writes to object storage, not
-# to the repository.
+# to the repository. The keep-schedules-on job below adds actions: write for
+# itself only.
 permissions:
   contents: read
 
@@ -92,3 +93,29 @@ jobs:
         # Exits 0 only on PASS with the status object written. A backup run
         # is either PASS or SYSTEM_FAIL: it does not judge the data.
         run: python run_backup.py
+
+  # Switches both scheduled workflows back on at every run, because GitHub
+  # switches off a public repository's schedules after 60 days without a
+  # push. The same job is in checks.yml, which explains it in full;
+  # tests/test_workflows.py checks that the two copies match.
+  keep-schedules-on:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Switch the scheduled workflows back on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # tests/test_workflows.py checks that this list is exactly the
+        # workflows that have a schedule.
+        run: |
+          for workflow in backup.yml checks.yml; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
+            if [ "$state" = "disabled_manually" ]; then
+              echo "$workflow was switched off by hand, so it is left off"
+            else
+              gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/enable"
+              echo "$workflow is on (it was $state)"
+            fi
+          done

@@ -33,7 +33,8 @@ on:
   workflow_dispatch:
 
 # Read access to the repository only. The job writes to object storage, not
-# to the repository.
+# to the repository. The keep-schedules-on job below adds actions: write for
+# itself only.
 permissions:
   contents: read
 
@@ -78,3 +79,42 @@ jobs:
         # PASS, BASELINE and WARN exit 0. DATA_FAIL, SYSTEM_FAIL and a failed
         # status write exit 1. See run_checks.py for why.
         run: python run_checks.py
+
+  # GitHub switches off a public repository's scheduled workflows after 60
+  # days without a push. It switched this one off on 2026-11-23, and no check
+  # ran for over two weeks. So every run switches both scheduled workflows
+  # back on, with the same API call as the "Enable workflow" button.
+  # backup.yml has the same job, so either workflow can bring the other back.
+  #
+  # GitHub does not document whether this restarts the 60-day count. If it
+  # does, neither workflow is switched off again. If not, the run GitHub
+  # starts as it switches a workflow off still finishes (the Checks run of
+  # 2026-11-23 did), and this job switches the workflow straight back on.
+  #
+  # A workflow switched off by hand (disabled_manually) is left off.
+  #
+  # A separate job, so that only these few lines get actions: write. The job
+  # above, which installs arcgis and holds the credentials, keeps read-only
+  # access to the repository. No `needs:`, so it runs even when that job
+  # fails.
+  keep-schedules-on:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Switch the scheduled workflows back on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # tests/test_workflows.py checks that this list is exactly the
+        # workflows that have a schedule.
+        run: |
+          for workflow in backup.yml checks.yml; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
+            if [ "$state" = "disabled_manually" ]; then
+              echo "$workflow was switched off by hand, so it is left off"
+            else
+              gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/enable"
+              echo "$workflow is on (it was $state)"
+            fi
+          done

@@ -20,6 +20,21 @@ know what happened inside a run. See
 [Operating the pipeline]({{ site.baseurl }}{% link developer-guide/operating.md %})
 for what the object contains.
 
+## Keeping the schedules switched on
+
+GitHub switches off a public repository's scheduled workflows after 60 days
+without a push. It switched off Checks on 2026-11-23, and no check ran for
+over two weeks. So both scheduled workflows have a small `keep-schedules-on`
+job that switches both of them back on at every run, using the same API call
+as the **Enable workflow** button. A workflow switched off by hand is left
+off.
+
+GitHub does not document whether this restarts its 60-day count. If it
+doesn't, the run GitHub starts as it switches a workflow off still finishes
+(the Checks run of 2026-11-23 did), and its `keep-schedules-on` job switches
+the workflow straight back on. If that fails too, the notification job
+reports the missed runs (see [Staleness, not just failure](#staleness-not-just-failure)).
+
 ## Why notification runs somewhere else
 
 Alerts go out by ordinary internal email, and the mail relay they use is

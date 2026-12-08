@@ -77,6 +77,11 @@ What the restore rehearsal on test copies did and did not cover:
   Jenkins job would keep running the last published version with no error.
   Each Jenkins build log prints the commit the code came from; compare it
   with `main` now and then.
+- **GitHub's 60-day switch-off.** The `keep-schedules-on` job relies on
+  GitHub behaviour that isn't documented (see
+  [How it runs]({{ site.baseurl }}{% link developer-guide/how-it-runs.md %})).
+  If a scheduled workflow ever shows `disabled_inactivity`, the job has
+  stopped working: switch the workflow back on and read that job's log.
 
 ## Service reconstruction is not a written runbook
 
